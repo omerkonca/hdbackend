@@ -21,6 +21,7 @@ router.get('/farmer', apiController.getFarmer);
 router.get('/prayers', apiController.getPrayerTimes);
 router.get('/obituaries', apiController.getObituaries);
 router.get('/daily-briefing', apiController.getDailyBriefing);
+router.get('/cron/evening-bulletin', apiController.cronEveningBulletin);
 router.get('/instagram', async (req, res) => {
   try {
     const instagramFeedService = require('../services/instagramFeedService');

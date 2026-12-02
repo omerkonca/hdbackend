@@ -142,11 +142,15 @@ async function generateWithGeminiModel({ apiKey, model, systemPrompt, userPrompt
 
 let _lastGeminiError = null;
 
-async function generateWithGemini({ systemPrompt, userPrompt }) {
+async function generateWithGemini({ systemPrompt, userPrompt, preferredGeminiModels = [] }) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
 
-  let candidates = geminiModelCandidates();
+  // Önce çağıranın tercih ettiği (ör. bülten için daha güçlü) modeller, sonra varsayılan sıra
+  let candidates = [
+    ...preferredGeminiModels.filter((m) => m && !DEPRECATED_GEMINI_MODELS.has(m)),
+    ...geminiModelCandidates(),
+  ].filter((m, i, arr) => arr.indexOf(m) === i);
   let lastError = null;
 
   for (let round = 0; round < 2; round++) {
@@ -192,11 +196,11 @@ async function generateWithGemini({ systemPrompt, userPrompt }) {
   return null;
 }
 
-async function generateWithOpenAI({ systemPrompt, userPrompt }) {
+async function generateWithOpenAI({ systemPrompt, userPrompt, openaiModel }) {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) return null;
 
-  const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+  const model = openaiModel || process.env.OPENAI_MODEL || 'gpt-4o-mini';
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -224,13 +228,17 @@ async function generateWithOpenAI({ systemPrompt, userPrompt }) {
   return { text, model: `openai:${model}` };
 }
 
-async function generateJson({ systemPrompt, userPrompt }) {
+/**
+ * options.preferredGeminiModels: önce denenecek Gemini modelleri (kota/hata olursa varsayılanlara düşer)
+ * options.openaiModel: OpenAI yedeği için model
+ */
+async function generateJson({ systemPrompt, userPrompt, preferredGeminiModels = [], openaiModel } = {}) {
   const providers = [generateWithGemini, generateWithOpenAI];
   let lastError = null;
 
   for (const provider of providers) {
     try {
-      const result = await provider({ systemPrompt, userPrompt });
+      const result = await provider({ systemPrompt, userPrompt, preferredGeminiModels, openaiModel });
       if (!result) continue;
       const parsed = extractJsonObject(result.text);
       if (!parsed || typeof parsed !== 'object') {

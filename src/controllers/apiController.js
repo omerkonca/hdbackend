@@ -710,6 +710,7 @@ class ApiController {
           sourceNewsCount: briefing.source_news_count,
           model: briefing.model,
           generatedAt: briefing.generated_at,
+          report: briefing.report || null,
         },
       });
     } catch (error) {
@@ -904,6 +905,26 @@ class ApiController {
     }
   }
 
+  /**
+   * Supabase pg_cron her akşam 20:00'de (TR) çağırır. Yalnızca "zamanı geldiyse ve bugün
+   * yayınlanmadıysa" üretir (idempotent); bu yüzden token gerekmez. Aynı dakikada tekrar
+   * çağrılarak AI kotası harcanmasın diye 5 dakikalık koruma var.
+   */
+  async cronEveningBulletin(req, res) {
+    const now = Date.now();
+    if (now - (ApiController._lastBulletinCronAt || 0) < 5 * 60 * 1000) {
+      return res.json({ ok: true, skipped: 'too-soon' });
+    }
+    ApiController._lastBulletinCronAt = now;
+    res.setHeader('Cache-Control', 'no-store');
+    // Yanıtı beklemeden döndür: üretim 1-2 dk sürebilir, pg_net zaman aşımına düşmesin
+    res.json({ ok: true, started: true });
+    const aiReporterService = require('../services/aiReporterService');
+    aiReporterService.generateIfDue().catch((err) => {
+      console.warn('[ai-reporter] cron trigger failed:', err.message);
+    });
+  }
+
   async triggerAiReporter(req, res) {
     try {
       const aiReporterService = require('../services/aiReporterService');
@@ -959,6 +980,7 @@ class ApiController {
         beautifyScraped: false,
         reporterEnabled: true,
         reporterRequireApproval: false,
+        reporterPushOnQuietDays: false,
         beautifyDailyLimit: 25,
         beautifyCountToday: 0,
         beautifyCountDate: null,
@@ -1039,7 +1061,7 @@ class ApiController {
 
   async saveAiNewsSettings(req, res) {
     try {
-      const { beautifyScraped, reporterEnabled, reporterRequireApproval, beautifyDailyLimit } = req.body;
+      const { beautifyScraped, reporterEnabled, reporterRequireApproval, reporterPushOnQuietDays, beautifyDailyLimit } = req.body;
       const fileService = require('../services/fileService');
       const data = await fileService.readCityContent();
 
@@ -1050,6 +1072,9 @@ class ApiController {
         beautifyScraped: beautifyScraped === true,
         reporterEnabled: reporterEnabled === true,
         reporterRequireApproval: reporterRequireApproval === true,
+        reporterPushOnQuietDays: reporterPushOnQuietDays === undefined
+          ? prev.reporterPushOnQuietDays === true
+          : reporterPushOnQuietDays === true,
         beautifyDailyLimit: Number.isFinite(limit) ? Math.max(0, Math.min(200, Math.round(limit))) : (prev.beautifyDailyLimit ?? 25),
       };
 

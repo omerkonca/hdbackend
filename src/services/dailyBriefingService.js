@@ -73,6 +73,32 @@ class DailyBriefingService {
     this._readCache = { trDate: null, row: null };
   }
 
+  invalidateCache() {
+    this._readCache = { trDate: null, row: null };
+  }
+
+  /**
+   * Akşam bülteni (AI muhabir) yayınlandığında bu tabloya kendi özetini yazar.
+   * Muhabir otomatik yayın modundaysa ayrı AI çağrısı yapılmaz; yalnızca muhabir
+   * saatinden 2 saat sonra hâlâ bugünün kaydı yoksa yedek olarak üretilir.
+   */
+  async _reporterOwnsBriefing() {
+    try {
+      const config = require('../config');
+      let enabled = config.AI_NEWS.REPORTER_ENABLED !== false;
+      let requireApproval = false;
+      const fileService = require('./fileService');
+      const city = await fileService.readCityContent();
+      if (city?.aiNewsSettings?.reporterEnabled !== undefined) {
+        enabled = city.aiNewsSettings.reporterEnabled === true;
+      }
+      requireApproval = city?.aiNewsSettings?.reporterRequireApproval === true;
+      return { owns: enabled && !requireApproval, reporterHour: config.AI_NEWS.REPORTER_HOUR_TR };
+    } catch (_) {
+      return { owns: false, reporterHour: 20 };
+    }
+  }
+
   _setReadCache(row) {
     this._readCache = { trDate: turkeyDateParts().date, row: row || null };
   }
@@ -286,6 +312,14 @@ JSON FORMATI:
 
     if (!force) {
       if (tr.hour < SCHEDULE_HOUR_TR) return null;
+
+      const { owns, reporterHour } = await this._reporterOwnsBriefing();
+      if (owns) {
+        // Bülten bu kaydı yazar; yalnızca bülten gecikirse/başarısız olursa yedek üret
+        if (tr.hour < reporterHour + 2) return null;
+        const existingToday = await this.getBriefingByDate(tr.date);
+        if (existingToday) return existingToday;
+      }
 
       const existing = await this.getBriefingByDate(tr.date);
       if (existing && !needsEveningRegeneration(existing, tr)) {

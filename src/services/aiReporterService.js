@@ -12,6 +12,25 @@ const fuelService = require('./fuelService');
 const aiClient = require('./aiClient');
 const fileService = require('./fileService');
 const crypto = require('crypto');
+const {
+  clusterNews,
+  buildCorpus,
+  findUngrounded,
+  scrubUngrounded,
+  renderFullText,
+} = require('../utils/bulletinHelpers');
+
+/** Bülten için önce denenecek (daha güçlü) modeller — günde tek çağrı olduğu için maliyeti düşük */
+const REPORTER_GEMINI_MODELS = String(process.env.AI_REPORTER_GEMINI_MODEL || 'gemini-2.5-pro')
+  .split(',')
+  .map((m) => m.trim())
+  .filter(Boolean);
+const REPORTER_OPENAI_MODEL = process.env.AI_REPORTER_OPENAI_MODEL || undefined;
+
+/** Önceki bülten bulunamazsa haber penceresi */
+const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Uzun kesintide (sunucu kapalı vb.) en fazla bu kadar geriye gidilir */
+const MAX_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 const TZ = 'Europe/Istanbul';
 
@@ -195,22 +214,6 @@ function outageTouchesTargetDate(item, targetDate) {
   return false;
 }
 
-/** AI'nın "kesinti yok" yalanını, elimde kayıt varken temizle. */
-function scrubFalseNoOutageClaims(text, hasOutages) {
-  if (!hasOutages || !text) return text;
-  let out = String(text);
-  const patterns = [
-    /planlı\s+(elektrik|su|doğalgaz|dogalgaz)(\s+veya\s+(elektrik|su|doğalgaz|dogalgaz))?\s+kesintisi\s+(bulunmuyor|yok|rapor\s+edilmedi)[^.!\n]*/gi,
-    /gün\s+boyunca\s+planlı\s+[^.!\n]*kesinti[^.!\n]*(bulunmuyor|yok|rapor\s+edilmedi)[^.!\n]*/gi,
-    /kesinti\s+(kaydı\s+)?(bulunmuyor|yok|rapor\s+edilmedi)[^.!\n]*/gi,
-    /(elektrik|su|doğalgaz|dogalgaz)(\s+veya\s+(elektrik|su|doğalgaz|dogalgaz))*\s+kesintisi\s+(bulunmuyor|yaşanmıyor|rapor\s+edilmedi)[^.!\n]*/gi,
-  ];
-  for (const re of patterns) {
-    out = out.replace(re, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  }
-  return out;
-}
-
 function formatOutageLine(o, { finished = false } = {}) {
   const isGas = String(o.type || '').toUpperCase().includes('GAZ') || normalizeTr(o.title || '').includes('dogalgaz') || normalizeTr(o.title || '').includes('gaz');
   const type = isGas ? 'Doğalgaz' : (o.type || (normalizeTr(o.title || '').includes('su') ? 'Su' : 'Elektrik'));
@@ -237,6 +240,26 @@ function formatOutageLine(o, { finished = false } = {}) {
     source ? `| Kaynak: ${source}` : null,
   ].filter(Boolean);
   return `- ${parts.join(' ')}`;
+}
+
+/** Uygulamada kart olarak gösterilecek sade kesinti kaydı */
+function outageEntry(o, { finished = false } = {}) {
+  const isGas = String(o.type || '').toUpperCase().includes('GAZ') || normalizeTr(o.title || '').includes('gaz');
+  const type = isGas ? 'Doğalgaz' : (o.type || (normalizeTr(o.title || '').includes('su') ? 'Su' : 'Elektrik'));
+  const start = formatTrClock(o.startAt);
+  const end = formatTrClock(o.endAt);
+  const when = start && end ? `${start}–${end}` : start ? `${start}'den itibaren` : end ? `${end}'e kadar` : '';
+  const typeStr = String(type);
+  return {
+    type: typeStr.charAt(0).toLocaleUpperCase('tr-TR') + typeStr.slice(1).toLocaleLowerCase('tr-TR'),
+    area: String(o.area || o.title || '').trim().slice(0, 160),
+    when,
+    finished,
+  };
+}
+
+function isSundayTr(isoDate) {
+  return new Date(`${isoDate}T12:00:00+03:00`).getUTCDay() === 0;
 }
 
 class AiReporterService {
@@ -301,8 +324,17 @@ class AiReporterService {
     }
   }
 
-  async collectCitySnapshot(targetDate) {
+  async collectCitySnapshot(targetDate, { windowStartMs } = {}) {
     const snapshot = {
+      outageList: [],
+      outagesKnown: false,
+      roadList: [],
+      obituaryList: [],
+      eventList: [],
+      pharmacyList: [],
+      fuelList: [],
+      newsRefs: {},
+      weatherTomorrow: null,
       weatherText: '',
       weatherHints: [],
       outagesText: '',
@@ -339,6 +371,14 @@ class AiReporterService {
           ? `Öbür gün (${dayAfter.date}): En yüksek ${dayAfter.maxTemp}°C / en düşük ${dayAfter.minTemp}°C — ${dayAfter.condition?.text || ''}`
           : '';
         snapshot.weatherText = [tonightLine, tomorrowLine, dayAfterLine].filter(Boolean).join('\n');
+        if (tomorrow) {
+          snapshot.weatherTomorrow = {
+            date: tomorrow.date,
+            maxTemp: tomorrow.maxTemp,
+            minTemp: tomorrow.minTemp,
+            condition: tomorrow.condition?.text || '',
+          };
+        }
 
         const hintSource = normalizeTr(`${tomorrow?.condition?.text || ''} ${cond}`);
         const hintTemp = Number(tomorrow?.maxTemp ?? temp);
@@ -378,6 +418,11 @@ class AiReporterService {
       for (const o of finishedToday) uniquePush(mergedFinished, o);
 
       snapshot.outageCount = mergedActive.length + mergedFinished.length;
+      snapshot.outagesKnown = true;
+      snapshot.outageList = [
+        ...mergedActive.slice(0, 12).map((o) => outageEntry(o)),
+        ...mergedFinished.slice(0, 12).map((o) => outageEntry(o, { finished: true })),
+      ];
       snapshot.activeOutageCount = mergedActive.length;
       snapshot.finishedOutageCount = mergedFinished.length;
 
@@ -419,6 +464,11 @@ class AiReporterService {
         })
         .slice(0, 10);
       snapshot.closureCount = active.length;
+      snapshot.roadList = active.map((c) => ({
+        title: String(c.title || '').trim(),
+        subtitle: String(c.subtitle || '').trim(),
+        status: String(c.status || 'Aktif'),
+      }));
       if (active.length > 0) {
         snapshot.closuresText = active
           .map((c) => `- ${c.title}${c.subtitle ? ` (${c.subtitle})` : ''} — ${c.status || 'Aktif'}`)
@@ -442,6 +492,11 @@ class AiReporterService {
         })
         .slice(0, 8);
       snapshot.obituaryCount = recent.length;
+      snapshot.obituaryList = recent.map((o) => ({
+        name: String(o.fullName || '').trim(),
+        date: o.deathDate ? String(o.deathDate).slice(0, 10) : '',
+        address: String(o.condolenceAddress || '').trim(),
+      }));
       if (recent.length > 0) {
         snapshot.obituariesText = recent
           .map(
@@ -461,8 +516,12 @@ class AiReporterService {
 
     // 5. Local news — pencere içindeki TÜM Düziçi haberleri; Osmaniye kısa bağlam
     try {
-      const targetTime = targetDate ? new Date(`${targetDate}T23:59:59+03:00`).getTime() : Date.now();
-      const startTime = targetTime - 24 * 60 * 60 * 1000;
+      // Pencere: bir önceki bültenden bu yana (dün 20:00 sonrası haberler kaçmasın)
+      const targetTime = Date.now();
+      const startTime = Number.isFinite(windowStartMs)
+        ? Math.max(windowStartMs, targetTime - MAX_WINDOW_MS)
+        : targetTime - DEFAULT_WINDOW_MS;
+      snapshot.windowStartIso = new Date(startTime).toISOString();
       const startIso = new Date(startTime).toISOString();
       const endIso = new Date(targetTime).toISOString();
 
@@ -502,7 +561,6 @@ class AiReporterService {
         }
       }
 
-      const maxAgeMs = 24 * 60 * 60 * 1000;
       const excerptOf = (n, maxLen = 520) => {
         const raw = String(n.fullText || n.summary || '')
           .replace(/\s+/g, ' ')
@@ -532,7 +590,7 @@ class AiReporterService {
 
         const pubTime = n.createdAt ? new Date(n.createdAt).getTime() : 0;
         if (Number.isFinite(pubTime) && pubTime > 0) {
-          if (targetTime - pubTime > maxAgeMs || pubTime > targetTime + 2 * 60 * 60 * 1000) {
+          if (pubTime < startTime || pubTime > targetTime + 2 * 60 * 60 * 1000) {
             continue;
           }
         }
@@ -570,24 +628,46 @@ class AiReporterService {
 
         if (!isDuzici && !isOsmaniye) continue;
 
-        const excerpt = excerptOf(n);
-        scored.push({
-          n,
-          rank: isDuzici ? 0 : 1,
-          text: `- [${isDuzici ? 'DÜZİÇİ' : 'OSMANİYE GENELİ'} | ${n.sourceName || 'Kaynak'}] ${n.title}${
-            excerpt ? `: ${excerpt}` : ''
-          }`,
-        });
+        scored.push({ n, rank: isDuzici ? 0 : 1 });
       }
 
-      scored.sort((a, b) => a.rank - b.rank);
-      // Düziçi: limit yok (pencere + filtre sonrası hepsi). Osmaniye: kısa bağlam için en fazla 4 seçkin madde.
-      const duziciPick = scored.filter((x) => x.rank === 0);
-      const osmaniyePick = scored.filter((x) => x.rank === 1).slice(0, 4);
+      // Aynı olayı anlatan haberleri (farklı gazeteler) tek maddede topla
+      const refs = {};
+      const toBlock = (cluster, ref, label) => {
+        const leadNews = cluster.lead.n;
+        const sources = [...new Set(cluster.items.map((x) => x.n.sourceName || 'Kaynak'))];
+        refs[ref] = {
+          lead: leadNews,
+          items: cluster.items.map((x) => ({
+            newsId: x.n.id,
+            title: x.n.title,
+            sourceName: x.n.sourceName || 'Kaynak',
+            url: x.n.sourceUrl || null,
+          })),
+        };
+        const extraTitles = cluster.items
+          .slice(1)
+          .map((x) => x.n.title)
+          .filter((t) => t && t !== leadNews.title)
+          .slice(0, 3);
+        const excerpt = excerptOf(leadNews);
+        return (
+          `- [${ref}] [${label} | ${sources.join(', ')}] ${leadNews.title}${excerpt ? `: ${excerpt}` : ''}` +
+          (extraTitles.length ? `\n  (Aynı olay, diğer başlıklar: ${extraTitles.join(' / ')})` : '')
+        );
+      };
+
+      // Düziçi: limit yok (pencere + filtre sonrası hepsi). Osmaniye: kısa bağlam için en fazla 4 olay.
+      const duziciClusters = clusterNews(scored.filter((x) => x.rank === 0));
+      const osmaniyeClusters = clusterNews(scored.filter((x) => x.rank === 1)).slice(0, 4);
+      const duziciPick = duziciClusters.map((c, i) => ({ text: toBlock(c, `H${i + 1}`, 'DÜZİÇİ') }));
+      const osmaniyePick = osmaniyeClusters.map((c, i) => ({ text: toBlock(c, `O${i + 1}`, 'OSMANİYE GENELİ') }));
+      snapshot.newsRefs = refs;
       snapshot.newsCount = duziciPick.length;
+      snapshot.rawDuziciNewsCount = scored.filter((x) => x.rank === 0).length;
       snapshot.osmaniyeNewsCount = osmaniyePick.length;
       console.log(
-        `[ai-reporter] News for AI: ${duziciPick.length} Düziçi (tümü) + ${osmaniyePick.length} Osmaniye`,
+        `[ai-reporter] News for AI: ${snapshot.rawDuziciNewsCount} Düziçi haberi -> ${duziciPick.length} olay + ${osmaniyePick.length} Osmaniye (pencere: ${snapshot.windowStartIso})`,
       );
 
       const newsBlocks = [];
@@ -618,6 +698,11 @@ class AiReporterService {
         })
         .slice(0, 8);
       snapshot.eventCount = upcoming.length;
+      snapshot.eventList = upcoming.map((e) => ({
+        title: String(e.title || '').trim(),
+        when: e.date ? String(e.date).slice(0, 16).replace('T', ' ') : '',
+        venue: String(e.venue || e.location || '').trim(),
+      }));
       if (upcoming.length > 0) {
         snapshot.eventsText = upcoming
           .map((e) => {
@@ -645,6 +730,11 @@ class AiReporterService {
         .slice(0, 6);
       const pick = todayList.length > 0 ? todayList : list.slice(0, 6);
       snapshot.pharmacyCount = pick.length;
+      snapshot.pharmacyList = pick.map((p) => ({
+        name: String(p.name || p.title || '').trim(),
+        address: String(p.address || '').trim(),
+        phone: String(p.phone || '').trim(),
+      }));
       if (pick.length > 0) {
         snapshot.pharmacyText = pick
           .map((p) => `- ${p.name || p.title}${p.address ? ` — ${p.address}` : ''}${p.phone ? ` (${p.phone})` : ''}`)
@@ -661,6 +751,9 @@ class AiReporterService {
     try {
       const prices = await fuelService.getPrices();
       const items = (prices || []).slice(0, 6);
+      snapshot.fuelList = items
+        .filter((p) => Number.isFinite(Number(p.price)))
+        .map((p) => ({ code: p.code || p.name, name: p.name || p.code, price: Number(p.price), unit: p.unit || 'TL/L' }));
       if (items.length > 0) {
         snapshot.fuelText = items
           .map((p) => `- ${p.name || p.code}: ${p.price} ${p.unit || 'TL/L'}`)
@@ -683,8 +776,7 @@ class AiReporterService {
       (snapshot.newsCount > 0 ? 2 : 0) +
       (snapshot.eventCount > 0 ? 1 : 0) +
       (snapshot.pharmacyCount > 0 ? 1 : 0) +
-      (snapshot.weatherText ? 1 : 0) +
-      (snapshot.fuelText && !snapshot.fuelText.includes('yok') ? 1 : 0)
+      (snapshot.weatherText ? 1 : 0)
     );
   }
 
@@ -707,67 +799,139 @@ class AiReporterService {
     return 'assets/images/ai_reporter_cover.jpg';
   }
 
-  buildPrompts({ targetDate, dateLabel, snapshot, quietDay }) {
-    const hasOutages = (snapshot.outageCount || 0) > 0;
+  /** Bir önceki günün (veya daha eski) bülteninin yayın zamanı — haber penceresinin başlangıcı */
+  async getPreviousReportTime(targetDate) {
+    const dayStartIso = new Date(`${targetDate}T00:00:00+03:00`).toISOString();
+    const pool = getDbPool();
+    try {
+      let createdAt = null;
+      if (pool) {
+        const res = await pool.query(
+          `SELECT created_at FROM news_items
+           WHERE id LIKE 'news-ai-reporter-%' AND created_at < $1
+           ORDER BY created_at DESC LIMIT 1`,
+          [dayStartIso],
+        );
+        createdAt = res.rows?.[0]?.created_at || null;
+      } else {
+        const db = requireSupabaseAdmin();
+        const { data } = await db
+          .from('news_items')
+          .select('created_at')
+          .like('id', 'news-ai-reporter-%')
+          .lt('created_at', dayStartIso)
+          .order('created_at', { ascending: false })
+          .limit(1);
+        createdAt = data?.[0]?.created_at || null;
+      }
+      const t = createdAt ? new Date(createdAt).getTime() : NaN;
+      return Number.isFinite(t) ? t : undefined;
+    } catch (err) {
+      console.warn('[ai-reporter] previous report lookup failed:', err.message);
+      return undefined;
+    }
+  }
+
+  /** Son bültenler: devamlılık ve pazar haftalık özeti için */
+  async getPreviousBriefings(targetDate, limit = 3) {
+    try {
+      const db = requireSupabaseAdmin();
+      const { data, error } = await db
+        .from('daily_news_briefings')
+        .select('briefing_date, today_title, today_summary, highlights')
+        .lt('briefing_date', targetDate)
+        .order('briefing_date', { ascending: false })
+        .limit(limit);
+      if (error) throw new Error(error.message);
+      return data || [];
+    } catch (err) {
+      console.warn('[ai-reporter] previous briefings lookup failed:', err.message);
+      return [];
+    }
+  }
+
+  /** Akaryakıt: yalnızca son bültenden bu yana değişen fiyatlar */
+  computeFuelChanges(fuelList, previous) {
+    const prevPrices = previous?.prices || {};
+    const changes = [];
+    for (const f of fuelList || []) {
+      const old = Number(prevPrices[f.code]);
+      if (!Number.isFinite(old) || !Number.isFinite(f.price)) continue;
+      if (Math.abs(old - f.price) >= 0.01) {
+        changes.push({ code: f.code, name: f.name, oldPrice: old, newPrice: f.price, unit: f.unit });
+      }
+    }
+    return changes;
+  }
+
+  buildPrompts({ targetDate, dateLabel, snapshot, quietDay, previousBriefings = [], weekly = false, fuelChanges = [] }) {
     const newsCount = snapshot.newsCount || 0;
     const systemPrompt =
       'Sen Düziçi (Osmaniye) ilçesinin resmi ve güvenilir akşam bülteni baş editörüsün. ' +
-      'Görevin: Son 24 saatte DÜZİÇİ ilçesinde ve beldelerinde (Yarbaşı, Ellek, Böcekli, Atalan) yaşanan tüm yerel gelişmeleri eksiksiz, net ve tarafsız gazeteci diliyle derlemek. ' +
+      'Görevin: Son bültenden bu yana DÜZİÇİ ilçesinde ve beldelerinde (Yarbaşı, Ellek, Böcekli, Atalan) yaşanan tüm yerel gelişmeleri eksiksiz, net ve tarafsız gazeteci diliyle derlemek. ' +
       'KRİTİK KURALLAR:\n' +
-      '1. KONUM AYRIMI: Osmaniye il merkezinde veya başka ilçelerde yaşanan olayları ASLA "İlçemizde kaza oldu", "İlçemizde şu yaşandı" diye Düziçi\'ne mal etme! Osmaniye il genelini ilgilendiren maddeleri mutlaka "Osmaniye genelinde..." diye ayrı bir arka plan bilgisi olarak sun. Düziçi dışındaki mahalle veya caddeleri Düziçi\'ne aitmiş gibi göstermek KESİNLİKLE YASAKTIR.\n' +
-      '2. DÜZİÇİ EKSİKSİZ AKTARIMI: "1. DÜZİÇİ YEREL GELİŞMELERİ" başlığı altında verilen TÜM haberleri (yol çalışmaları, belediye ve kurum ziyaretleri, teknoloji/altyapı yatırımları, taziye vb.) bültende mutlaka yer ver. Önemli bir Düziçi konusunu atlayıp yerine dış haber doldurma.\n' +
-      '3. UYDURMA, SPEKÜLASYON VE DOLGU YASAKTIR: Verilmeyen bilgileri, yemek tariflerini veya asılsız iddiaları bültene sokma.\n' +
+      '1. KONUM AYRIMI: Osmaniye il merkezinde veya başka ilçelerde yaşanan olayları ASLA Düziçi\'ne mal etme. Osmaniye il genelini ilgilendiren maddeleri yalnızca osmaniyeNote alanında "Osmaniye genelinde..." diye kısaca yaz.\n' +
+      '2. DÜZİÇİ EKSİKSİZ AKTARIMI: [H1], [H2]... ile işaretli HER olay en az bir story içinde refs olarak yer almalı. Bir olayı atlama.\n' +
+      '3. UYDURMA YASAK: Yalnızca verilen metinlerde geçen isimleri, sayıları, saatleri, tarihleri ve kurumları kullan. Kaynakta olmayan kişi adı, rakam, saat veya iddia yazma; emin değilsen o ayrıntıyı hiç yazma. Yazdıkların otomatik olarak kaynakla karşılaştırılıyor.\n' +
+      '4. ESKİ HABERİ YENİ GİBİ SUNMA: "ÖNCEKİ BÜLTENLER" yalnızca bağlamdır. Bugünkü bir olay önceki bir konunun devamıysa bunu belirt ("Dün duyurulan ... bugün tamamlandı" gibi); önceki bültenlerdeki olayları bugün olmuş gibi anlatma.\n' +
       'Yanıtını yalnızca geçerli JSON olarak ver.';
 
-    const outageRule = hasOutages
-      ? `KESİNTİ KURALI: Aşağıda ${snapshot.outageCount} adet teyitli kesinti kaydı listelendi. Bunları ⚡ ELEKTRİK & ALTYAPI bölümünde mahalle ve saat belirterek net aktar. İlçe genelini vuran olağanüstü bir kesinti değilse manşeti kesintiye boğma; günün asıl yerel haberini veya genel bülten kurgusunu manşet yap.`
-      : `KESİNTİ KURALI: Bugün Düziçi genelinde kayıtlı planlı bir elektrik veya su kesintisi bulunmuyor. İlgili bölümde dürüstçe "İlçemizde bugün için kayıtlı planlı bir elektrik veya su kesintisi bulunmuyor." şeklinde sade ve net olarak belirt. Asla kesinti uydurma veya başlığa kesinti yazma.`;
-
     const quietNote = quietDay
-      ? `\nNot: Bugün veri skoru düşük (sakin gün). Kısa, ölçülü ve profesyonel bir bülten yaz. Boşluğu uydurma haberle doldurma.\n`
+      ? `\nNot: Bugün veri skoru düşük (sakin gün). Kısa, ölçülü ve profesyonel yaz. Boşluğu uydurma haberle doldurma.\n`
       : '';
 
     const coverageRule =
       newsCount > 0
-        ? `KAPSAM KURALI: Haber listesinde ${newsCount} adet DÜZİÇİ haberi var. Bunların hepsini bültende ele al; önemli bir başlığı atlama. ` +
-          `Benzer/tekrarlayan haberleri birleştirerek anlatabilirsin ama konuyu yok sayma. Önce en kritik gelişmeleri yaz, sonra diğerlerini kısa paragraflarla tamamla.`
-        : `KAPSAM KURALI: Bugün listede sınırlı yerel haber var. Abartma; mevcut veriyle dürüst bir özet yaz.`;
+        ? `KAPSAM KURALI: Listede ${newsCount} ayrı DÜZİÇİ olayı var (aynı olayı anlatan farklı gazete haberleri tek maddede birleştirildi). Her olay için bir story yaz; çok küçük ve benzer iki olayı tek story'de iki ref ile birleştirebilirsin. En önemli olay ilk sırada olsun.`
+        : `KAPSAM KURALI: Bugün kayıtlı Düziçi haberi yok. stories boş dizi olsun; intro'da sakin bir gün geçtiğini dürüstçe belirt.`;
+
+    const prevText = previousBriefings.length
+      ? previousBriefings
+          .map((b) => {
+            const hl = Array.isArray(b.highlights) ? b.highlights.slice(0, 4).join(' | ') : '';
+            return `- ${b.briefing_date}: ${b.today_title}${hl ? ` — ${hl}` : ''}${weekly && b.today_summary ? `\n  Özet: ${b.today_summary}` : ''}`;
+          })
+          .join('\n')
+      : 'Kayıt yok.';
+
+    const fuelText = fuelChanges.length
+      ? fuelChanges.map((f) => `- ${f.name}: ${f.oldPrice} → ${f.newPrice} ${f.unit}`).join('\n')
+      : 'Son bültenden bu yana akaryakıt fiyatı değişmedi (bültende bahsetme).';
+
+    const weeklyRule = weekly
+      ? `HAFTALIK SAYI: Bugün pazar. weekSummary alanında "ÖNCEKİ BÜLTENLER" ve bugünün haberlerinden yola çıkarak haftanın 5-7 cümlelik derli toplu özetini yaz. title "Düziçi Haftalık Bülten: ..." biçiminde olsun.\n`
+      : '';
 
     const userPrompt =
       `Tarih: ${dateLabel} (${targetDate})\n` +
       `Konum odağı: Düziçi, Osmaniye (önce ilçe, sonra gerekirse il)\n` +
       quietNote +
-      `\n=== DÜZİÇİ / YEREL HABERLER (son 24 saat — ${newsCount} Düziçi + ${snapshot.osmaniyeNewsCount || 0} Osmaniye) ===\n${snapshot.newsText || 'Sınırlı'}\n\n` +
+      `\n=== DÜZİÇİ / YEREL HABERLER (son bültenden bu yana — ${newsCount} Düziçi olayı + ${snapshot.osmaniyeNewsCount || 0} Osmaniye) ===\n${snapshot.newsText || 'Sınırlı'}\n\n` +
       `=== ELEKTRİK & SU KESİNTİLERİ (aktif + bugün tamamlanan) ===\n${snapshot.outagesText || 'Veri yok'}\n\n` +
       `=== YOL VE TRAFİK ===\n${snapshot.closuresText || 'Veri yok'}\n\n` +
       `=== HAVA (yarın odaklı) ===\n${snapshot.weatherText || 'Veri yok'}\n\n` +
-      `=== NÖBETÇİ ECZANE ===\n${snapshot.pharmacyText || 'Veri yok'}\n\n` +
       `=== ETKİNLİKLER ===\n${snapshot.eventsText || 'Veri yok'}\n\n` +
       `=== VEFAT İLANLARI ===\n${snapshot.obituariesText || 'Veri yok'}\n\n` +
-      `=== AKARYAKIT ===\n${snapshot.fuelText || 'Veri yok'}\n\n` +
-      `${outageRule}\n` +
-      `${coverageRule}\n\n` +
-      `YAZIM VE FORMAT KURALLARI (PROFESYONEL YEREL BÜLTEN):\n` +
-      `1. title: Net, bilgilendirici yerel manşet (max 90 karakter). Clickbait ve abartılı emoji yağmuru yok.\n` +
-      `   - Örnek: "Düziçi Akşam Bülteni: [günün asıl gelişmeleri kısa]"\n` +
-      `   - Kesinti yoksa başlıkta kesintiden bahsetme. Büyük/genel kesinti varsa başlığa taşıyabilirsin.\n\n` +
-      `2. summary: 2-3 cümle, max 220 karakter. Günün ne olduğunu tarafsız ve anlaşılır özetle.\n\n` +
-      `3. fullText: Mobilde rahat okunan, editöryel akış. Markdown (#) yerine sade emoji + BÜYÜK HARFLİ bölüm başlıkları. Paragraflar arasında birer boş satır bırak:\n` +
-      `   - GİRİŞ: Bir cümleyle günün çerçevesini çiz (ne oldu, neden önemli).\n` +
-      `   - GÜNÜN GELİŞMELERİ: "1. DÜZİÇİ YEREL GELİŞMELERİ" altındaki TÜM maddeleri paragraflar halinde eksiksiz aktar. Yol çalışmaları, altyapı yatırımları ve belediye temasları gibi tüm yerel konuları atlamadan anlat. Varsa Osmaniye il geneli maddelerini en sonda 1-2 cümlelik genel bilgi olarak geç.\n` +
-      `   - ŞEHİR REHBERİ:\n` +
-      `     ⚡ ELEKTRİK & ALTYAPI: Varsa mahalle/saat; yoksa "İlçemizde bugün için kayıtlı planlı bir kesinti bulunmuyor."\n` +
-      `     💊 NÖBETÇİ ECZANE: Ad, mahalle, adres, telefon.\n` +
-      `     ☀️ HAVA DURUMU: Yarın sıcaklık + kısa, pratik uyarı.\n` +
-      `     🚧 YOL & TRAFİK: Varsa yaz; yoksa bölümü kısalt veya atla.\n` +
-      `     🕊️ VEFAT İLANLARI: Varsa saygıyla; yoksa bölümü tamamen atla.\n` +
-      `   - KAPANIŞ: Kısa, sakin imza — "Hepsi Düziçi · Akşam Bülteni". Etkileşim avı / agresif CTA yok.\n` +
-      `   - İsteğe bağlı: Günün konusuyla ilgili tek, saygılı bir soru (zorunlu değil).\n\n` +
-      `4. questionOfTheDay: Varsa tek cümle; yoksa boş string "" yaz.\n` +
-      `5. keyHighlights: 3-5 kısa hap madde (günün asıl başlıkları + gerekirse eczane/hava).\n` +
-      `6. themeHint: news|city|outage|rain|hot|cold|event|pharmacy|memorial|calm\n\n` +
+      `=== AKARYAKIT DEĞİŞİMİ ===\n${fuelText}\n\n` +
+      `=== ÖNCEKİ BÜLTENLER (yalnızca bağlam) ===\n${prevText}\n\n` +
+      `${coverageRule}\n` +
+      weeklyRule +
+      `\nNOT: Kesinti, nöbetçi eczane, yol, etkinlik, vefat ve akaryakıt listeleri uygulamada veriden otomatik gösterilir; bunları stories içinde tekrar listeleme. ` +
+      `Yalnızca ilçe genelini etkileyen büyük bir kesinti veya yol kapanması varsa bir story olarak işleyebilirsin.\n\n` +
+      `YAZIM KURALLARI:\n` +
+      `1. title: Net, bilgilendirici yerel manşet (max 90 karakter): "${weekly ? 'Düziçi Haftalık Bülten' : 'Düziçi Akşam Bülteni'}: [en önemli 2-3 konu, virgül ve "ve" ile]". Clickbait ve emoji yok.\n` +
+      `2. summary: 2-3 cümle, max 220 karakter, tarafsız.\n` +
+      `3. intro: Günün çerçevesini çizen 1-2 cümle.\n` +
+      `4. stories: Her biri {"refs":["H1"],"headline":"max 60 karakter","body":"2-4 cümle, akıcı gazete dili"}. Markdown ve emoji yok.\n` +
+      `5. osmaniyeNote: Osmaniye geneli maddeleri varsa 1-2 cümle; yoksa "".\n` +
+      `6. weatherNote: Yarının havası 1-2 cümle + kısa pratik tavsiye (sıcaklıkları verilen sayılarla yaz).\n` +
+      `7. weekSummary: ${weekly ? 'Haftanın 5-7 cümlelik özeti.' : 'Bu haftanın gelişmelerini toparlayan 2-4 cümle (önceki bültenler + bugün).'}\n` +
+      `8. keyHighlights: 3-5 kısa madde (her biri max 85 karakter), en önemlisi önce. Bildirimde gösterilecek.\n` +
+      `9. questionOfTheDay: Günün konusuyla ilgili tek, saygılı soru veya "".\n` +
+      `10. leadRef: Günün en önemli olayının ref'i (ör. "H1") veya "".\n` +
+      `11. themeHint: news|city|outage|rain|hot|cold|event|pharmacy|memorial|calm\n\n` +
       `JSON:\n` +
-      `{"title":"...","summary":"...","fullText":"...","questionOfTheDay":"...","keyHighlights":["...","...","..."],"themeHint":"news"}`;
+      `{"title":"...","summary":"...","intro":"...","stories":[{"refs":["H1"],"headline":"...","body":"..."}],"osmaniyeNote":"","weatherNote":"...","weekSummary":"...","keyHighlights":["...","...","..."],"questionOfTheDay":"","leadRef":"H1","themeHint":"news"}`;
 
     return { systemPrompt, userPrompt };
   }
@@ -776,7 +940,11 @@ class AiReporterService {
     let lastError = null;
     for (let i = 1; i <= attempts; i++) {
       try {
-        return await aiClient.generateJson(prompts);
+        return await aiClient.generateJson({
+          ...prompts,
+          preferredGeminiModels: REPORTER_GEMINI_MODELS,
+          openaiModel: REPORTER_OPENAI_MODEL,
+        });
       } catch (err) {
         lastError = err;
         console.warn(`[ai-reporter] AI attempt ${i}/${attempts} failed: ${err.message}`);
@@ -788,10 +956,93 @@ class AiReporterService {
     throw lastError || new Error('AI üretimi başarısız');
   }
 
+  /** Model çıktısını normalize eder */
+  normalizeAiOutput(data) {
+    const str = (v, max = 2000) => String(v || '').replace(/\*\*|__|#+\s/g, '').trim().slice(0, max);
+    const stories = Array.isArray(data.stories)
+      ? data.stories
+          .map((st) => ({
+            refs: Array.isArray(st?.refs) ? st.refs.map((r) => String(r).trim().toUpperCase()) : [],
+            headline: str(st?.headline, 90),
+            body: str(st?.body, 1500),
+          }))
+          .filter((st) => st.body)
+      : [];
+    return {
+      title: str(data.title, 110),
+      summary: str(data.summary, 250),
+      intro: str(data.intro, 500),
+      stories,
+      osmaniyeNote: str(data.osmaniyeNote, 500),
+      weatherNote: str(data.weatherNote, 400),
+      weekSummary: str(data.weekSummary, 1500),
+      keyHighlights: Array.isArray(data.keyHighlights)
+        ? data.keyHighlights.map((x) => str(x, 120)).filter(Boolean).slice(0, 5)
+        : [],
+      questionOfTheDay: str(data.questionOfTheDay, 200),
+      leadRef: String(data.leadRef || '').trim().toUpperCase(),
+      themeHint: String(data.themeHint || '').trim().toLowerCase(),
+    };
+  }
+
+  /** Kaynakta olmayan sayı/isim içeren tüm ifadeler */
+  collectUngrounded(out, corpus) {
+    const fields = [
+      out.title,
+      out.summary,
+      out.intro,
+      out.osmaniyeNote,
+      out.weatherNote,
+      out.weekSummary,
+      out.questionOfTheDay,
+      ...out.keyHighlights,
+      ...out.stories.flatMap((s) => [s.headline, s.body]),
+    ];
+    return [...new Set(fields.flatMap((f) => findUngrounded(f || '', corpus)))];
+  }
+
+  /** İkinci denemede de kalan kaynaksız cümleleri çıkarır */
+  scrubOutput(out, corpus) {
+    const removed = [];
+    const scrub = (text) => {
+      const r = scrubUngrounded(text || '', corpus);
+      removed.push(...r.removed);
+      return r.text;
+    };
+    const titleProblems = findUngrounded(out.title, corpus);
+    const cleaned = {
+      ...out,
+      summary: scrub(out.summary),
+      intro: scrub(out.intro),
+      osmaniyeNote: scrub(out.osmaniyeNote),
+      weatherNote: scrub(out.weatherNote),
+      weekSummary: scrub(out.weekSummary),
+      questionOfTheDay: scrub(out.questionOfTheDay),
+      keyHighlights: out.keyHighlights.filter((h) => {
+        const p = findUngrounded(h, corpus);
+        if (p.length) removed.push({ sentence: h, problems: p });
+        return p.length === 0;
+      }),
+      stories: out.stories
+        .map((s) => ({
+          ...s,
+          headline: findUngrounded(s.headline, corpus).length ? '' : s.headline,
+          body: scrub(s.body),
+        }))
+        .filter((s) => s.body),
+    };
+    if (titleProblems.length) {
+      removed.push({ sentence: out.title, problems: titleProblems });
+      cleaned.title = '';
+    }
+    return { out: cleaned, removed };
+  }
+
   async generateDailyReport({ force = false, publish = true } = {}) {
     const tr = turkeyDateParts();
     const targetDate = tr.date;
     const dateLabel = formatTrDateLabel(targetDate);
+    const weekly = isSundayTr(targetDate);
 
     const todayHash = crypto.createHash('md5').update(`ai-reporter-${targetDate}`).digest('hex');
     const todayId = `news-ai-reporter-${todayHash}`;
@@ -821,10 +1072,20 @@ class AiReporterService {
       throw new Error('AI client is not configured.');
     }
 
+    let settings = {};
+    try {
+      settings = (await fileService.readCityContent())?.aiNewsSettings || {};
+    } catch (_) {}
+
     console.log(`[ai-reporter] Collecting enriched city snapshot for ${targetDate}...`);
     await this.saveReporterStatus({ lastReporterError: null, lastReporterSkipped: false });
-    const snapshot = await this.collectCitySnapshot(targetDate);
-    const score = this.scoreSnapshot(snapshot);
+    const [windowStartMs, previousBriefings] = await Promise.all([
+      this.getPreviousReportTime(targetDate),
+      this.getPreviousBriefings(targetDate, weekly ? 6 : 3),
+    ]);
+    const snapshot = await this.collectCitySnapshot(targetDate, { windowStartMs });
+    const fuelChanges = this.computeFuelChanges(snapshot.fuelList, settings.lastReporterFuel);
+    const score = this.scoreSnapshot(snapshot) + (fuelChanges.length ? 1 : 0);
     const quietDay = score <= 2;
 
     if (score === 0 && !force) {
@@ -838,40 +1099,121 @@ class AiReporterService {
       return null;
     }
 
-    const prompts = this.buildPrompts({ targetDate, dateLabel, snapshot, quietDay });
-    const { data, model } = await this.generateWithRetry(prompts, 2);
+    const prompts = this.buildPrompts({
+      targetDate,
+      dateLabel,
+      snapshot,
+      quietDay,
+      previousBriefings,
+      weekly,
+      fuelChanges,
+    });
+    const corpus = buildCorpus(`${prompts.systemPrompt}\n${prompts.userPrompt}\n${dateLabel}`);
 
-    const title = String(data.title || `Düziçi akşam bülteni — ${dateLabel}`).trim().slice(0, 110);
-    let summary = String(data.summary || '').trim().slice(0, 250);
-    let fullText = String(data.fullText || '').trim();
+    // 1. deneme → kaynaksız ifade varsa geri bildirimle 2. deneme → kalanları temizle
+    let { data, model } = await this.generateWithRetry(prompts, 2);
+    let out = this.normalizeAiOutput(data);
+    let ungrounded = this.collectUngrounded(out, corpus);
+    let groundingRetry = false;
+    if (ungrounded.length) {
+      console.warn(`[ai-reporter] Kaynakta olmayan ifadeler: ${ungrounded.join(' | ')} — yeniden üretiliyor`);
+      groundingRetry = true;
+      try {
+        const retry = await this.generateWithRetry(
+          {
+            systemPrompt: prompts.systemPrompt,
+            userPrompt:
+              `${prompts.userPrompt}\n\nUYARI: Önceki denemende kaynak metinlerde OLMAYAN şu ifadeleri yazdın: ${ungrounded.join(' | ')}. ` +
+              `Bunları ve kaynakta geçmeyen hiçbir sayı/isim/saat bilgisini kullanma.`,
+          },
+          1,
+        );
+        const retryOut = this.normalizeAiOutput(retry.data);
+        const retryUngrounded = this.collectUngrounded(retryOut, corpus);
+        if (retryUngrounded.length <= ungrounded.length && retryOut.stories.length >= Math.min(out.stories.length, 1)) {
+          out = retryOut;
+          model = retry.model;
+          ungrounded = retryUngrounded;
+        }
+      } catch (err) {
+        console.warn('[ai-reporter] grounding retry failed:', err.message);
+      }
+    }
+    let removedSentences = [];
+    if (ungrounded.length) {
+      const scrubbed = this.scrubOutput(out, corpus);
+      out = scrubbed.out;
+      removedSentences = scrubbed.removed;
+      console.warn(`[ai-reporter] ${removedSentences.length} kaynaksız cümle bültenden çıkarıldı`);
+    }
+
+    // Kapsam: modelin atladığı Düziçi olaylarını kaynağın kendi özetiyle ekle (uydurma riski yok)
+    const refs = snapshot.newsRefs || {};
+    const covered = new Set(out.stories.flatMap((s) => s.refs));
+    for (const [ref, info] of Object.entries(refs)) {
+      if (!ref.startsWith('H') || covered.has(ref)) continue;
+      const raw = String(info.lead.summary || info.lead.fullText || '').replace(/\s+/g, ' ').trim();
+      const body = raw.split(/(?<=[.!?])\s+/).slice(0, 2).join(' ').slice(0, 400);
+      out.stories.push({ refs: [ref], headline: String(info.lead.title || '').slice(0, 90), body: body || info.lead.title });
+    }
+
+    const headlines = out.stories.map((s) => s.headline).filter(Boolean);
+    const prefix = weekly ? 'Düziçi Haftalık Bülten' : 'Düziçi Akşam Bülteni';
+    let title = out.title;
+    if (!title) {
+      const topics = headlines.slice(0, 3);
+      title = topics.length
+        ? `${prefix}: ${topics.length > 1 ? `${topics.slice(0, -1).join(', ')} ve ${topics[topics.length - 1]}` : topics[0]}`
+        : `${prefix} — ${dateLabel}`;
+    }
+    title = title.slice(0, 110);
+    const summary = (out.summary || out.intro || title).slice(0, 250);
+    let keyHighlights = out.keyHighlights;
+    if (!keyHighlights.length) keyHighlights = headlines.slice(0, 4);
+
+    const leadNews = refs[out.leadRef]?.lead || refs.H1?.lead || null;
+    const report = {
+      version: 1,
+      date: targetDate,
+      weekly,
+      title,
+      summary,
+      intro: out.intro,
+      stories: out.stories.map((s) => {
+        const seen = new Set();
+        const sources = s.refs
+          .flatMap((r) => refs[r]?.items || [])
+          .filter((x) => (seen.has(x.newsId) ? false : seen.add(x.newsId)));
+        return { headline: s.headline, body: s.body, sources };
+      }),
+      osmaniyeNote: out.osmaniyeNote,
+      weekSummary: out.weekSummary,
+      weather: { note: out.weatherNote, tomorrow: snapshot.weatherTomorrow },
+      outages: snapshot.outageList,
+      outagesKnown: snapshot.outagesKnown,
+      pharmacies: snapshot.pharmacyList,
+      roads: snapshot.roadList,
+      obituaries: snapshot.obituaryList,
+      events: snapshot.eventList,
+      fuelChanges,
+      highlights: keyHighlights,
+      questionOfTheDay: out.questionOfTheDay,
+      leadNewsId: leadNews?.id || null,
+      windowStart: snapshot.windowStartIso || null,
+      grounding: { retried: groundingRetry, removed: removedSentences.length },
+    };
+    const fullText = renderFullText(report);
     if (!fullText || fullText.length < 80) {
       throw new Error('AI metni çok kısa veya boş');
     }
 
-    // Kesinti kaydı varken model "kesinti yok" yazarsa temizle
-    const hasOutages = (snapshot.outageCount || 0) > 0;
-    summary = scrubFalseNoOutageClaims(summary, hasOutages).slice(0, 250);
-    fullText = scrubFalseNoOutageClaims(fullText, hasOutages);
-    if (hasOutages && !/kesinti/i.test(fullText)) {
-      fullText = `${fullText}\n\n⚡ ELEKTRİK & ALTYAPI:\n${snapshot.outagesText}`.trim();
-    }
-
-    // Günün sorusu üretildiyse ama fullText içinde geçmiyorsa metne ekle
-    const questionOfTheDay = String(data.questionOfTheDay || '').trim();
-    if (questionOfTheDay && !fullText.includes(questionOfTheDay)) {
-      if (!/GÜNÜN SORUSU/i.test(fullText)) {
-        fullText = `${fullText}\n\n🗣️ GÜNÜN SORUSU: ${questionOfTheDay} Yorumlarda buluşalım!`.trim();
-      }
-    }
-
-    const keyHighlights = Array.isArray(data.keyHighlights)
-      ? data.keyHighlights.map((x) => String(x || '').trim()).filter(Boolean)
-      : [];
-
-    const theme =
-      String(data.themeHint || '').trim().toLowerCase() ||
-      this.pickDominantTheme(snapshot, title, summary);
+    const theme = out.themeHint || this.pickDominantTheme(snapshot, title, summary);
     const imageUrl = this.pickCoverImage(theme, `${title}|${targetDate}`);
+    const questionOfTheDay = out.questionOfTheDay;
+    const fuelSnapshot = {
+      date: targetDate,
+      prices: Object.fromEntries((snapshot.fuelList || []).map((f) => [f.code, f.price])),
+    };
 
     const newArticle = {
       id: force ? `news-ai-reporter-${todayHash}-${Date.now().toString(36)}` : todayId,
@@ -890,6 +1232,20 @@ class AiReporterService {
       fetched_at: new Date().toISOString(),
     };
 
+    const draftPayload = {
+      title,
+      summary,
+      fullText,
+      imageUrl,
+      theme,
+      model,
+      score,
+      date: targetDate,
+      questionOfTheDay,
+      keyHighlights,
+      report,
+    };
+
     if (!publish) {
       this._lastCompletedDate = targetDate;
       await this.saveReporterStatus({
@@ -902,30 +1258,12 @@ class AiReporterService {
         lastReporterModel: model,
         lastReporterSkipped: false,
         lastReporterDraftOnly: true,
-        lastReporterDraft: {
-          title,
-          summary,
-          fullText,
-          imageUrl,
-          theme,
-          model,
-          score,
-          date: targetDate,
-          questionOfTheDay,
-          keyHighlights,
-        },
+        lastReporterDraft: draftPayload,
+        lastReporterGrounding: report.grounding,
       });
       return {
         draft: true,
-        title,
-        summary,
-        fullText,
-        imageUrl,
-        theme,
-        model,
-        score,
-        questionOfTheDay,
-        keyHighlights,
+        ...draftPayload,
         item: newArticle,
       };
     }
@@ -934,6 +1272,7 @@ class AiReporterService {
     if (force) {
       newArticle.id = todayId;
     }
+    report.newsId = newArticle.id;
 
     const pool = getDbPool();
     let saved = newArticle;
@@ -961,13 +1300,13 @@ class AiReporterService {
           newArticle.id,
           newArticle.title,
           newArticle.summary,
-          newArticle.full_text || newArticle.fullText || null,
-          newArticle.image_url || newArticle.imageUrl,
-          Array.isArray(newArticle.images) ? newArticle.images : (newArticle.image_url ? [newArticle.image_url] : []),
-          newArticle.created_at || new Date().toISOString(),
-          newArticle.source_url || newArticle.sourceUrl,
-          newArticle.source_name || newArticle.sourceName || 'Şehir Muhabiri (AI)',
-          newArticle.category || 'Düziçi',
+          newArticle.full_text,
+          newArticle.image_url,
+          newArticle.images,
+          newArticle.created_at,
+          newArticle.source_url,
+          newArticle.source_name,
+          newArticle.category,
           newArticle.verified === true,
           newArticle.is_ai_generated === true,
           newArticle.is_ai_optimized === true,
@@ -979,6 +1318,7 @@ class AiReporterService {
         console.error('[ai-reporter] PG upsert error:', pgErr.message);
       }
     } else {
+      const db = requireSupabaseAdmin();
       const { data: dbSaved, error } = await db.from('news_items').upsert(newArticle).select('*').single();
       if (error) throw new Error(error.message);
       if (dbSaved) saved = dbSaved;
@@ -988,21 +1328,35 @@ class AiReporterService {
       newsService.prependToCache(newsService.mapDbRowToItem(saved));
     } catch (_) {}
 
+    // Ana sayfa günlük özet kartı da aynı bültenden beslenir (tek AI çağrısı, tutarlı içerik)
+    await this.saveBriefingFromReport({ targetDate, title, summary, report, model, sourceCount: snapshot.rawDuziciNewsCount || 0 });
+
     console.log(`[ai-reporter] Published: "${title}" theme=${theme} score=${score} model=${model}`);
 
-    // Push notification gönderimi: Günde en fazla 1 kez bildirim gitmesi garanti edilir
+    // Push: günde en fazla 1 kez; sakin günlerde (haber/kesinti yok) gönderilmez
     let pushSent = false;
+    let pushSkippedQuiet = false;
     try {
       const cityCheck = await fileService.readCityContent();
       const pushAlreadySentToday = cityCheck?.aiNewsSettings?.lastReporterPushDate === targetDate;
+      // Sakin gün = yeni Düziçi haberi, kesinti ve yol kapanması yok (eczane/hava her gün var)
+      const quietPush =
+        (snapshot.newsCount || 0) === 0 &&
+        (snapshot.outageCount || 0) === 0 &&
+        (snapshot.closureCount || 0) === 0 &&
+        settings.reporterPushOnQuietDays !== true;
       if (pushAlreadySentToday) {
         console.log(`[ai-reporter] Push notification for ${targetDate} already sent today. Skipping FCM push.`);
+      } else if (quietPush) {
+        pushSkippedQuiet = true;
+        console.log('[ai-reporter] Sakin gün — bildirim gönderilmedi.');
       } else {
         const fcmService = require('./fcmService');
         if (fcmService.isFcmConfigured()) {
+          const push = this.buildPushPayload({ title, keyHighlights, weekly });
           await fcmService.sendToTopic('news_duzici', {
-            title: 'Düziçi akşam bülteni hazır 📰',
-            body: title,
+            ...push,
+            collapseKey: `ai_reporter_${targetDate}`,
             data: { route: String(newArticle.id) },
           });
           pushSent = true;
@@ -1018,6 +1372,7 @@ class AiReporterService {
       lastReporterOk: true,
       lastReporterDate: targetDate,
       ...(pushSent ? { lastReporterPushDate: targetDate } : {}),
+      lastReporterPushSkippedQuiet: pushSkippedQuiet,
       lastReporterError: null,
       lastReporterTitle: title,
       lastReporterScore: score,
@@ -1025,21 +1380,62 @@ class AiReporterService {
       lastReporterModel: model,
       lastReporterSkipped: false,
       lastReporterDraftOnly: false,
+      lastReporterGrounding: report.grounding,
+      lastReporterFuel: fuelSnapshot,
       lastReporterDraft: {
-        title,
-        summary,
-        fullText,
-        imageUrl,
-        theme,
-        model,
-        score,
-        date: targetDate,
+        ...draftPayload,
         published: true,
         newsId: newArticle.id,
       },
     });
 
     return saved;
+  }
+
+  /** Bildirim: başlık = günün manşeti, gövde = ilk iki öne çıkan madde */
+  buildPushPayload({ title, keyHighlights = [], weekly = false }) {
+    const cut = (text, max) => {
+      const t = String(text || '').trim();
+      if (t.length <= max) return t;
+      const slice = t.slice(0, max - 1);
+      return `${slice.slice(0, slice.lastIndexOf(' ') > max * 0.6 ? slice.lastIndexOf(' ') : slice.length)}…`;
+    };
+    const topics = String(title).includes(':') ? String(title).split(':').slice(1).join(':').trim() : String(title);
+    const pushTitle = `${weekly ? '🗓️ Haftalık Bülten' : '📰 Akşam Bülteni'}: ${cut(topics, 50)}`;
+    const body = keyHighlights.length
+      ? cut(keyHighlights.slice(0, 2).map((h) => `• ${h}`).join('\n'), 178)
+      : cut(title, 178);
+    return { title: pushTitle, body };
+  }
+
+  async saveBriefingFromReport({ targetDate, title, summary, report, model, sourceCount }) {
+    const row = {
+      briefing_date: targetDate,
+      today_title: title.slice(0, 120),
+      today_summary: summary,
+      week_summary: report.weekSummary || '',
+      highlights: report.highlights || [],
+      source_news_count: sourceCount,
+      model,
+      generated_at: new Date().toISOString(),
+      report,
+    };
+    try {
+      const db = requireSupabaseAdmin();
+      let { error } = await db.from('daily_news_briefings').upsert(row, { onConflict: 'briefing_date' });
+      if (error && /report/i.test(error.message)) {
+        // Migration henüz uygulanmadıysa sütunsuz kaydet
+        console.warn('[ai-reporter] daily_news_briefings.report sütunu yok — migration uygulanmalı');
+        const { report: _omit, ...withoutReport } = row;
+        ({ error } = await db.from('daily_news_briefings').upsert(withoutReport, { onConflict: 'briefing_date' }));
+      }
+      if (error) throw new Error(error.message);
+      try {
+        require('./dailyBriefingService').invalidateCache();
+      } catch (_) {}
+    } catch (err) {
+      console.warn('[ai-reporter] briefing save failed:', err.message);
+    }
   }
 
   async generateIfDue() {
