@@ -233,6 +233,18 @@ function renderFullText(report) {
     );
   }
 
+  if (report.locked && (report.locked.stories || report.locked.weekly)) {
+    const bits = [];
+    if (report.locked.stories) bits.push(`${report.locked.stories} haber daha`);
+    if (report.locked.weekly) bits.push('haftanın özeti');
+    const heads = (report.locked.headlines || []).slice(0, 3);
+    parts.push(
+      `🔒 PLUS: Bültenin devamı (${bits.join(' ve ')}) Hepsi Düziçi Plus üyelerine açık.` +
+        (heads.length ? ` Devamında: ${heads.join(' · ')}.` : '') +
+        ' Uygulamanın güncel sürümünden Plus ile okuyabilirsiniz.',
+    );
+  }
+
   if (report.questionOfTheDay) {
     parts.push(`🗣️ GÜNÜN SORUSU: ${report.questionOfTheDay} Yorumlarda buluşalım!`);
   }

@@ -22,6 +22,9 @@ router.get('/prayers', apiController.getPrayerTimes);
 router.get('/obituaries', apiController.getObituaries);
 router.get('/daily-briefing', apiController.getDailyBriefing);
 router.get('/cron/evening-bulletin', apiController.cronEveningBulletin);
+router.post('/premium/verify', apiController.premiumVerify);
+router.post('/premium/status', apiController.premiumStatus);
+router.get('/bulletin/full', apiController.getFullBulletin);
 router.get('/instagram', async (req, res) => {
   try {
     const instagramFeedService = require('../services/instagramFeedService');

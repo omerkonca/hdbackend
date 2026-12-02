@@ -925,6 +925,70 @@ class ApiController {
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Plus abonelik doğrulama + Plus içeriği
+  // ---------------------------------------------------------------------------
+
+  async premiumVerify(req, res) {
+    res.setHeader('Cache-Control', 'no-store');
+    const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+    const now = Date.now();
+    ApiController._verifyHits = ApiController._verifyHits || new Map();
+    const hits = (ApiController._verifyHits.get(ip) || []).filter((t) => now - t < 60 * 60 * 1000);
+    if (hits.length >= 30) return res.status(429).json({ ok: false, message: 'Çok fazla deneme' });
+    hits.push(now);
+    ApiController._verifyHits.set(ip, hits);
+
+    try {
+      const { platform, transactionId, purchaseToken, deviceId, appVersion } = req.body || {};
+      const premium = require('../services/premiumEntitlementService');
+      const result = await premium.verifyPurchase({
+        platform: String(platform || '').toLowerCase(),
+        transactionId: transactionId ? String(transactionId).slice(0, 200) : null,
+        purchaseToken: purchaseToken ? String(purchaseToken).slice(0, 2000) : null,
+        deviceId: deviceId ? String(deviceId).slice(0, 100) : null,
+        appVersion: appVersion ? String(appVersion).slice(0, 40) : null,
+      });
+      return res.json({ ok: true, ...result });
+    } catch (error) {
+      const status = error.code === 'NOT_CONFIGURED' ? 503 : error.code === 'BAD_REQUEST' ? 400 : 502;
+      console.warn('[premium] verify failed:', error.message);
+      return res.status(status).json({ ok: false, message: error.message });
+    }
+  }
+
+  async premiumStatus(req, res) {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const premium = require('../services/premiumEntitlementService');
+      const result = await premium.refreshToken(req.body?.token);
+      return res.json({ ok: true, ...result });
+    } catch (error) {
+      return res.status(500).json({ ok: false, message: error.message });
+    }
+  }
+
+  async getFullBulletin(req, res) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    try {
+      const date = String(req.query.date || '');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ ok: false, message: 'Geçersiz tarih' });
+      const premium = require('../services/premiumEntitlementService');
+      const ok = await premium.hasAccess(req.headers['x-premium-token']);
+      if (!ok) return res.status(403).json({ ok: false, message: 'Plus üyeliği gerekli' });
+      const { requireSupabaseAdmin } = require('../utils/supabaseAdmin');
+      const { data, error } = await requireSupabaseAdmin()
+        .from('daily_bulletin_full')
+        .select('report')
+        .eq('briefing_date', date)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      return res.json({ ok: true, report: data?.report || null });
+    } catch (error) {
+      return res.status(500).json({ ok: false, message: 'Bülten alınamadı.', detail: error.message });
+    }
+  }
+
   async triggerAiReporter(req, res) {
     try {
       const aiReporterService = require('../services/aiReporterService');
@@ -981,6 +1045,8 @@ class ApiController {
         reporterEnabled: true,
         reporterRequireApproval: false,
         reporterPushOnQuietDays: false,
+        bulletinPaywallEnabled: false,
+        bulletinFreeStoryCount: 2,
         beautifyDailyLimit: 25,
         beautifyCountToday: 0,
         beautifyCountDate: null,
@@ -1046,6 +1112,13 @@ class ApiController {
         briefing,
         latestReporter,
         backendVersion: require('../../package.json').version,
+        premiumStore: (() => {
+          try {
+            return require('../services/premiumEntitlementService').storeStatus();
+          } catch (_) {
+            return { apple: false, google: false };
+          }
+        })(),
         aiGeminiCandidates: (() => {
           try {
             return require('../services/aiClient').getGeminiModelCandidates();
@@ -1061,7 +1134,15 @@ class ApiController {
 
   async saveAiNewsSettings(req, res) {
     try {
-      const { beautifyScraped, reporterEnabled, reporterRequireApproval, reporterPushOnQuietDays, beautifyDailyLimit } = req.body;
+      const {
+        beautifyScraped,
+        reporterEnabled,
+        reporterRequireApproval,
+        reporterPushOnQuietDays,
+        bulletinPaywallEnabled,
+        bulletinFreeStoryCount,
+        beautifyDailyLimit,
+      } = req.body;
       const fileService = require('../services/fileService');
       const data = await fileService.readCityContent();
 
@@ -1075,6 +1156,12 @@ class ApiController {
         reporterPushOnQuietDays: reporterPushOnQuietDays === undefined
           ? prev.reporterPushOnQuietDays === true
           : reporterPushOnQuietDays === true,
+        bulletinPaywallEnabled: bulletinPaywallEnabled === undefined
+          ? prev.bulletinPaywallEnabled === true
+          : bulletinPaywallEnabled === true,
+        bulletinFreeStoryCount: Number.isFinite(Number(bulletinFreeStoryCount))
+          ? Math.max(1, Math.min(10, Math.round(Number(bulletinFreeStoryCount))))
+          : (prev.bulletinFreeStoryCount ?? 2),
         beautifyDailyLimit: Number.isFinite(limit) ? Math.max(0, Math.min(200, Math.round(limit))) : (prev.beautifyDailyLimit ?? 25),
       };
 

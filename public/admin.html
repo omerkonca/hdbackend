@@ -2714,6 +2714,18 @@
             <span style="color:var(--text-muted); font-size:12px; margin-left:28px; margin-top:-8px">
               Kapalıyken Düziçi haberi ve kesinti olmayan günlerde bülten yayınlanır ama bildirim gitmez (bildirim yorgunluğunu azaltır).
             </span>
+            <label style="display:flex; align-items:center; gap:10px; margin-top:6px">
+              <input type="checkbox" id="aiBulletinPaywallEnabled" style="width:18px; height:18px; accent-color:var(--primary)">
+              👑 Akşam bülteninin devamını Plus üyelerine ayır
+            </label>
+            <div style="display:flex; align-items:center; gap:8px; margin-left:28px; font-size:13px">
+              Ücretsiz haber sayısı:
+              <input type="number" id="aiBulletinFreeStoryCount" min="1" max="10" value="2" style="width:64px">
+            </div>
+            <span style="color:var(--text-muted); font-size:12px; margin-left:28px">
+              Eczane, kesinti, yol, hava ve vefat bilgileri her zaman herkese açıktır. Yalnızca ilk haberlerden sonrası ve pazar haftalık özeti kilitlenir.
+            </span>
+            <div id="aiPremiumStoreHint" style="margin:4px 0 0 28px; font-size:12px"></div>
             <div id="aiReporterCronHint" style="margin:8px 0 0 28px; padding:10px 12px; background:#fff7ed; border:1px solid #fed7aa; border-radius:10px; font-size:12px; color:#9a3412; line-height:1.45">
               <strong>Zamanlama notu:</strong> Render light modda job saatte bir kontrol eder. Daha kesin 20:00 için harici cron ile
               <code>POST /api/admin/news/trigger-reporter</code> + admin token kullanın.
@@ -8911,6 +8923,17 @@ Nöbetçi eczaneler, elektrik & su kesintileri, vefat ilanları, son dakika habe
         if (approvalEl) approvalEl.checked = s.reporterRequireApproval === true;
         const quietPushEl = document.getElementById('aiReporterPushOnQuietDays');
         if (quietPushEl) quietPushEl.checked = s.reporterPushOnQuietDays === true;
+        const paywallEl = document.getElementById('aiBulletinPaywallEnabled');
+        if (paywallEl) paywallEl.checked = s.bulletinPaywallEnabled === true;
+        const freeCountEl = document.getElementById('aiBulletinFreeStoryCount');
+        if (freeCountEl) freeCountEl.value = Number(s.bulletinFreeStoryCount ?? 2);
+        const storeHint = document.getElementById('aiPremiumStoreHint');
+        if (storeHint) {
+          const st = data.premiumStore || {};
+          const mark = (ok) => (ok ? '✅' : '❌');
+          storeHint.innerHTML = `Mağaza doğrulaması: Apple ${mark(st.apple)} · Google Play ${mark(st.google)}` +
+            ((!st.apple || !st.google) ? ' <span style="color:#b91c1c">— eksik olan mağazada Plus kullanıcıları bülteni açamaz; kilidi açmadan önce Render ortam değişkenlerini ekleyin.</span>' : '');
+        }
         const limitEl = document.getElementById('aiBeautifyDailyLimit');
         if (limitEl) limitEl.value = Number(s.beautifyDailyLimit ?? 25);
         renderAiStatus(s, data.briefing, data.latestReporter);
@@ -9049,6 +9072,8 @@ Nöbetçi eczaneler, elektrik & su kesintileri, vefat ilanları, son dakika habe
         const reporterEnabled = document.getElementById('aiReporterEnabled').checked;
         const reporterRequireApproval = document.getElementById('aiReporterRequireApproval')?.checked === true;
         const reporterPushOnQuietDays = document.getElementById('aiReporterPushOnQuietDays')?.checked === true;
+        const bulletinPaywallEnabled = document.getElementById('aiBulletinPaywallEnabled')?.checked === true;
+        const bulletinFreeStoryCount = Number(document.getElementById('aiBulletinFreeStoryCount')?.value || 2);
         const beautifyDailyLimit = Number(document.getElementById('aiBeautifyDailyLimit')?.value || 25);
         const res = await fetch('/api/admin/news/ai-settings', {
           method: 'POST',
@@ -9056,7 +9081,7 @@ Nöbetçi eczaneler, elektrik & su kesintileri, vefat ilanları, son dakika habe
             'Content-Type': 'application/json',
             'x-admin-token': currentToken
           },
-          body: JSON.stringify({ beautifyScraped, reporterEnabled, reporterRequireApproval, reporterPushOnQuietDays, beautifyDailyLimit })
+          body: JSON.stringify({ beautifyScraped, reporterEnabled, reporterRequireApproval, reporterPushOnQuietDays, bulletinPaywallEnabled, bulletinFreeStoryCount, beautifyDailyLimit })
         });
         const data = await res.json();
         if (data.ok) {

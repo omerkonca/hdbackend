@@ -1202,10 +1202,14 @@ class AiReporterService {
       windowStart: snapshot.windowStartIso || null,
       grounding: { retried: groundingRetry, removed: removedSentences.length },
     };
-    const fullText = renderFullText(report);
-    if (!fullText || fullText.length < 80) {
+    const fullReportText = renderFullText(report);
+    if (!fullReportText || fullReportText.length < 80) {
       throw new Error('AI metni çok kısa veya boş');
     }
+
+    // Plus: açıksa ilk N haber + şehir rehberi herkese, kalanı abonelere
+    const { publicReport, locked } = this.splitForPaywall(report, settings);
+    const fullText = locked ? renderFullText(publicReport) : fullReportText;
 
     const theme = out.themeHint || this.pickDominantTheme(snapshot, title, summary);
     const imageUrl = this.pickCoverImage(theme, `${title}|${targetDate}`);
@@ -1273,6 +1277,7 @@ class AiReporterService {
       newArticle.id = todayId;
     }
     report.newsId = newArticle.id;
+    publicReport.newsId = newArticle.id;
 
     const pool = getDbPool();
     let saved = newArticle;
@@ -1329,7 +1334,16 @@ class AiReporterService {
     } catch (_) {}
 
     // Ana sayfa günlük özet kartı da aynı bültenden beslenir (tek AI çağrısı, tutarlı içerik)
-    await this.saveBriefingFromReport({ targetDate, title, summary, report, model, sourceCount: snapshot.rawDuziciNewsCount || 0 });
+    await this.saveBriefingFromReport({
+      targetDate,
+      title,
+      summary,
+      report: publicReport,
+      fullReport: report,
+      fullText: fullReportText,
+      model,
+      sourceCount: snapshot.rawDuziciNewsCount || 0,
+    });
 
     console.log(`[ai-reporter] Published: "${title}" theme=${theme} score=${score} model=${model}`);
 
@@ -1408,12 +1422,51 @@ class AiReporterService {
     return { title: pushTitle, body };
   }
 
-  async saveBriefingFromReport({ targetDate, title, summary, report, model, sourceCount }) {
+  /**
+   * Plus kilidi. Kamu hizmeti bilgileri (eczane, kesinti, yol, hava, vefat) hiçbir zaman
+   * kilitlenmez; yalnızca ilk N haberden sonrası ve pazar haftalık özeti Plus'a ayrılır.
+   */
+  splitForPaywall(report, settings = {}) {
+    if (settings.bulletinPaywallEnabled !== true) return { publicReport: report, locked: false };
+    const freeCount = Math.max(1, Number(settings.bulletinFreeStoryCount) || 2);
+    const lockedStories = Math.max(0, report.stories.length - freeCount);
+    const lockWeekly = Boolean(report.weekly && report.weekSummary);
+    if (!lockedStories && !lockWeekly) return { publicReport: report, locked: false };
+    return {
+      locked: true,
+      publicReport: {
+        ...report,
+        stories: report.stories.slice(0, freeCount),
+        weekSummary: lockWeekly ? '' : report.weekSummary,
+        questionOfTheDay: report.questionOfTheDay,
+        locked: {
+          stories: lockedStories,
+          weekly: lockWeekly,
+          headlines: report.stories.slice(freeCount).map((s) => s.headline).filter(Boolean).slice(0, 6),
+        },
+      },
+    };
+  }
+
+  async saveBriefingFromReport({ targetDate, title, summary, report, fullReport, fullText, model, sourceCount }) {
+    // Tam rapor yalnızca servis rolünün okuyabildiği tabloya
+    if (fullReport) {
+      try {
+        const db = requireSupabaseAdmin();
+        const { error } = await db.from('daily_bulletin_full').upsert(
+          { briefing_date: targetDate, report: fullReport, full_text: fullText || null, updated_at: new Date().toISOString() },
+          { onConflict: 'briefing_date' },
+        );
+        if (error) throw new Error(error.message);
+      } catch (err) {
+        console.warn('[ai-reporter] full bulletin save failed:', err.message);
+      }
+    }
     const row = {
       briefing_date: targetDate,
       today_title: title.slice(0, 120),
       today_summary: summary,
-      week_summary: report.weekSummary || '',
+      week_summary: report.weekSummary || '',  // haftalık sayıda kilitliyse boş
       highlights: report.highlights || [],
       source_news_count: sourceCount,
       model,
