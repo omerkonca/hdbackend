@@ -1,0 +1,9 @@
+# Satır sonları repoda her zaman LF tutulur; Windows'ta çalışma kopyası
+# core.autocrlf ile CRLF olabilir. Karışık satır sonları tüm dosyanın
+# değişmiş görünmesine yol açıyordu.
+* text=auto
+
+# Windows betikleri CRLF kalmalı
+*.bat eol=crlf
+*.cmd eol=crlf
+*.ps1 eol=crlf

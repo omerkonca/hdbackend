@@ -33,12 +33,14 @@ class PrayerService {
           fetchedAt: now,
           data: result.data,
         };
+        require('./sourceHealth').recordSuccess('prayer', 'aladhan');
         return result.data;
       }
       
       throw new Error('Invalid Aladhan API response format.');
     } catch (error) {
       console.error('❌ Failed to fetch prayer times from Aladhan:', error.message);
+      require('./sourceHealth').recordFailure('prayer', error);
       // Fallback to stale cache if available, or throw
       if (this.cache.data) {
         console.log('[prayer-service] Returning cached stale prayer times.');

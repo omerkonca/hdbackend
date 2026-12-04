@@ -438,6 +438,43 @@ class ApiController {
     }
   }
 
+  /**
+   * Veri kaynaklarinin saglik durumu (yonetim paneli "Sistem Durumu").
+   * Supabase `source_health` tablosu (deprem ve Render satirlari Supabase'deki
+   * bekci tarafindan yazilir) + bu sunucunun bellekteki anlik durumu.
+   */
+  async getSourceHealth(req, res) {
+    const sourceHealth = require('../services/sourceHealth');
+    const live = sourceHealth.snapshot();
+    let stored = [];
+    let storeError = null;
+    try {
+      const { getSupabaseAdmin } = require('../utils/supabaseAdmin');
+      const db = getSupabaseAdmin();
+      if (db) {
+        const { data, error } = await db.from('source_health').select('*').order('source');
+        if (error) storeError = error.message;
+        else stored = data || [];
+      } else {
+        storeError = 'Supabase servis anahtari tanimli degil';
+      }
+    } catch (err) {
+      storeError = err.message;
+    }
+    // Bellekteki durum daha guncelse onu kullan (tablo 30 dk'da bir yazilir).
+    const bySource = new Map(stored.map((r) => [r.source, r]));
+    for (const row of live) {
+      const prev = bySource.get(row.source) || {};
+      bySource.set(row.source, { ...prev, ...row, alert_state: prev.alert_state || 'ok' });
+    }
+    res.json({
+      ok: true,
+      now: new Date().toISOString(),
+      storeError,
+      sources: [...bySource.values()].sort((a, b) => String(a.source).localeCompare(String(b.source))),
+    });
+  }
+
   async refreshFinance(req, res) {
     try {
       const items = await financeService.getQuotes({ forceRefresh: true });

@@ -643,9 +643,11 @@ class OutageService {
       console.info(
         `[outages] ${active.length} aktif, ${history.length} geçmiş güncellendi.`,
       );
+      require('./sourceHealth').recordSuccess('outages', this.cache.source);
       return active;
     } catch (error) {
       console.error('Outage fetch error:', error);
+      require('./sourceHealth').recordFailure('outages', error);
       return this.cache.data;
     } finally {
       this._isFetching = false;

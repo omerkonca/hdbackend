@@ -40,6 +40,20 @@ function getEstimatedIntensityText(magnitude, distanceKm) {
   return 'Hafif / Hissedilebilir';
 }
 
+/** AFAD UTC tarihini epoch ms'ye çevirir; geçersizse 0. */
+function parseAfadUtc(date) {
+  const s = String(date || '').trim();
+  if (!s) return 0;
+  const iso = /[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : `${s.replace(' ', 'T')}Z`;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/** Epoch ms -> "YYYY-MM-DD HH:MM:SS" Türkiye saati (UTC+3, yaz saati yok). */
+function toTurkeyDateString(ts) {
+  return new Date(ts + 3 * 60 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+}
+
 /**
  * 1. AFAD Resmi Doğrudan API (Hızlı otomatik ilk çözümler: 30-90 sn içinde yayınlanır)
  */
@@ -47,7 +61,8 @@ async function fetchFromAfadDirect(limit = 60) {
   try {
     const end = new Date(Date.now() + 10 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
     const start = new Date(Date.now() - 48 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
-    const url = `https://deprem.afad.gov.tr/apiv2/event/filter?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&orderby=timedesc&limit=${limit}`;
+    // AFAD eski adresi (deprem.afad.gov.tr/apiv2) buraya yönlendiriyor.
+    const url = `https://servisnet.afad.gov.tr/apigateway/deprem/apiv2/event/filter?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&orderby=timedesc&limit=${limit}`;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
@@ -69,8 +84,12 @@ async function fetchFromAfadDirect(limit = 60) {
       const mag = parseFloat(item.magnitude);
       const depth = parseFloat(item.depth);
       const dist = calculateDistanceKm(DUZICI_LAT, DUZICI_LNG, lat, lng);
-      const rawDate = String(item.date || '').replace('T', ' ');
-      const ts = new Date(`${item.date}+03:00`).getTime() || Date.now();
+      // AFAD `date` UTC'dir ve saat dilimi içermez ("2026-12-04T15:05:45");
+      // Kandilli'deki aynı deprem 18:05:44 TSİ. Eskiden +03:00 sanılıyordu:
+      // AFAD depremleri 3 saat eski görünüyor, bildirim hiç tetiklenmiyordu.
+      const ts = parseAfadUtc(item.date);
+      if (!ts) return null;
+      const rawDate = toTurkeyDateString(ts);
       const voteInfo = feltVotes.get(`afad-${item.eventID}`) || { total: 0, soft: 0, strong: 0 };
 
       return {
@@ -90,7 +109,7 @@ async function fetchFromAfadDirect(limit = 60) {
         isUpdate: item.isEventUpdate === true,
         feltVotes: voteInfo,
       };
-    });
+    }).filter(Boolean);
   } catch (err) {
     console.warn('[earthquakeService] AFAD Direct API fetch failed:', err.message);
     return [];
@@ -327,4 +346,6 @@ module.exports = {
   getEarthquakeStats,
   recordFeltVote,
   calculateDistanceKm,
+  parseAfadUtc,
+  toTurkeyDateString,
 };

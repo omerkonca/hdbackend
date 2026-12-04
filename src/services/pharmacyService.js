@@ -422,6 +422,19 @@ class PharmacyService {
   }
 
   async scrapeDutyPharmacies() {
+    const health = require('./sourceHealth');
+    try {
+      const list = await this._scrapeDutyPharmaciesChain();
+      if (!Array.isArray(list) || list.length === 0) throw new Error('Eczane listesi bos geldi');
+      health.recordSuccess('pharmacy', `${list.length} eczane`);
+      return list;
+    } catch (err) {
+      health.recordFailure('pharmacy', err);
+      throw err;
+    }
+  }
+
+  async _scrapeDutyPharmaciesChain() {
     try {
       return await this.scrapeOsmaniyeEczaciOdasi();
     } catch (errOdasi) {

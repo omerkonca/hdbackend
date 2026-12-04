@@ -112,9 +112,14 @@ async function verifyApple({ transactionId, productIds }) {
           priceMicros: Number.isFinite(Number(tx.price)) ? Number(tx.price) : null,
           currency: tx.currency || null,
         };
-        if (!best || (candidate.active && !best.active) || (candidate.expiresAt || '') > (best.expiresAt || '')) {
-          best = candidate;
-        }
+        // Aktif kayıt her zaman kazanır; aktiflik aynıysa süresi geç biten.
+        // (Eskiden iade edilmiş ama geç biten kayıt aktif olanın yerine geçip
+        // ödeme yapmış kullanıcının Plus'ını düşürebiliyordu.)
+        const better =
+          !best ||
+          (candidate.active && !best.active) ||
+          (candidate.active === best.active && (candidate.expiresAt || '') > (best.expiresAt || ''));
+        if (better) best = candidate;
       }
     }
     if (!best) throw new Error('Apple: bu işlemde Plus aboneliği yok');

@@ -1336,6 +1336,7 @@
       <!-- Sistem Grubu -->
       <div class="menu-group-title" onclick="toggleMenuGroup('groupSystem')">⚙️ Sistem <span class="arrow">▼</span></div>
       <div class="menu-group-items" id="groupSystem">
+        <div class="nav-item" onclick="switchView('sourceHealth')">🩺 Sistem Durumu</div>
         <div class="nav-item" onclick="switchView('backups')">📦 Yedekler</div>
         <div class="nav-item" onclick="switchView('json')" style="color:#94a3b8">💻 Gelişmiş (JSON)</div>
       </div>
@@ -2394,6 +2395,19 @@
 
 
       <!-- Backups -->
+      <div id="sourceHealthView" class="view-section">
+        <div class="card">
+          <div class="section-title">🩺 Sistem Durumu</div>
+          <p style="color:var(--text-muted); font-size:13px">
+            Her veri kaynağının son başarılı ve başarısız çekimi. Bir kaynak 1 saatten uzun süre veri alamazsa,
+            Render sunucusu ~25 dk yanıt vermezse ya da deprem kontrolü 20 dk susarsa Supabase'deki bekçi
+            telefonunuza bildirim gönderir (uygulamada yönetim paneline giriş yaptığınız cihaz).
+          </p>
+          <button class="btn" style="margin-top:8px" onclick="loadSourceHealth()">🔄 Yenile</button>
+          <div id="sourceHealthList" style="margin-top:16px">Yükleniyor...</div>
+        </div>
+      </div>
+
       <div id="backupsView" class="view-section">
         <div class="card">
           <div class="section-title">📦 Veri Yedekleri</div>
@@ -3700,6 +3714,47 @@
       }
     }
 
+    async function loadSourceHealth() {
+      const box = document.getElementById('sourceHealthList');
+      if (!box) return;
+      box.textContent = 'Yükleniyor...';
+      const fmtAgo = (iso) => {
+        if (!iso) return '—';
+        const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
+        if (min < 1) return 'az önce';
+        if (min < 120) return min + ' dk önce';
+        if (min < 48 * 60) return Math.round(min / 60) + ' saat önce';
+        return Math.round(min / 1440) + ' gün önce';
+      };
+      const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      try {
+        const res = await fetch('/api/admin/source-health', { headers: { 'x-admin-token': currentToken } });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.message || ('HTTP ' + res.status));
+        const rows = (data.sources || []).map((r) => {
+          const failing = Boolean(r.failing_since);
+          const badge = failing
+            ? '<span style="color:#ef4444;font-weight:800">● Hatalı</span>'
+            : (r.last_success_at ? '<span style="color:#22c55e;font-weight:800">● Çalışıyor</span>' : '<span style="color:#94a3b8">● Veri yok</span>');
+          const alerting = r.alert_state === 'alerting' ? ' <span title="Bekçi uyarı gönderdi">🔔</span>' : '';
+          return '<tr>' +
+            '<td style="padding:8px"><b>' + esc(r.label || r.source) + '</b><br><span style="color:#94a3b8;font-size:11px">' + esc(r.source) + '</span></td>' +
+            '<td style="padding:8px">' + badge + alerting + (failing ? '<br><span style="font-size:11px">' + esc(fmtAgo(r.failing_since)) + 'den beri</span>' : '') + '</td>' +
+            '<td style="padding:8px">' + esc(fmtAgo(r.last_success_at)) + (r.detail ? '<br><span style="color:#94a3b8;font-size:11px">' + esc(r.detail) + '</span>' : '') + '</td>' +
+            '<td style="padding:8px;font-size:12px;color:#f87171">' + (failing ? esc(r.last_error || '') : '') + '</td>' +
+            '</tr>';
+        }).join('');
+        box.innerHTML = (data.storeError ? '<p style="color:#f59e0b">Kayıt tablosu okunamadı: ' + esc(data.storeError) + '</p>' : '') +
+          (rows
+            ? '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">' +
+              '<tr style="text-align:left;color:#94a3b8"><th style="padding:8px">Kaynak</th><th style="padding:8px">Durum</th><th style="padding:8px">Son başarılı</th><th style="padding:8px">Hata</th></tr>' +
+              rows + '</table></div>'
+            : '<p>Henüz kayıt yok. Kaynaklar ilk kez kullanıldıkça burada görünür.</p>');
+      } catch (err) {
+        box.innerHTML = '<p style="color:#ef4444">Durum alınamadı: ' + esc(err.message) + '</p>';
+      }
+    }
+
     async function loadPushStatus() {
       const box = document.getElementById('pushStatusBox');
       if (!box || !currentToken) return;
@@ -4227,6 +4282,7 @@
         citizenReports: ['İhbar Yönetimi', 'Vatandaş ihbarlarını inceleyin ve durumlarını güncelleyin.'],
         listingRequests: ['İlan Talepleri', '"İlan Ver" formundan gelen talepleri arayın, ücretlendirin ve yayınlayın.'],
         backups: ['Yedekler', 'Veri güvenliği ve geri yükleme merkezi.'],
+        sourceHealth: ['🩺 Sistem Durumu', 'Veri kaynakları, Render sunucusu ve deprem bildirimi sağlığı.'],
         json: ['Gelişmiş Düzenleyici', 'JSON verilerine doğrudan müdahale edin.'],
         autoGallery: ['Oto Galeri İlanları', 'Esnafların satılık/kiralık araç ilanlarını yönetin.'],
         realEstate: ['Emlak İlanları', 'Esnafların ve sahibinden satılık/kiralık emlak ve arsa ilanlarını yönetin.'],
@@ -4244,6 +4300,9 @@
       
       if (view === 'analytics') {
         loadDetailedAnalytics();
+      }
+      if (view === 'sourceHealth') {
+        loadSourceHealth();
       }
       if (view === 'push') {
         loadPushStatus();

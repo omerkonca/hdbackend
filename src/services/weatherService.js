@@ -54,6 +54,7 @@ class WeatherService {
       
       this.cache.data = processed;
       this.cache.fetchedAt = now;
+      require('./sourceHealth').recordSuccess('weather', 'open-meteo');
       
       return processed;
     } catch (error) {
@@ -70,26 +71,16 @@ class WeatherService {
         
         this.cache.data = processed;
         this.cache.fetchedAt = now;
+        require('./sourceHealth').recordSuccess('weather', 'wttr.in (yedek)');
         return processed;
       } catch (fallbackError) {
         console.error('❌ wttr.in fallback error:', fallbackError.message);
         
-        // Safety Fallback (Never return 500)
-        return {
-          current: {
-            temp: 20,
-            feelsLike: 20,
-            humidity: 50,
-            windSpeed: 0,
-            condition: { text: 'Veri Bekleniyor', icon: 'cloud' },
-            code: 0,
-            isDay: true,
-          },
-          forecast: [],
-          location: 'Düziçi',
-          fetchedAt: new Date().toISOString(),
-          error: error.message
-        };
+        require('./sourceHealth').recordFailure('weather', `open-meteo: ${error.message}; wttr.in: ${fallbackError.message}`);
+        // Sahte hava durumu (20°C "Veri Bekleniyor") dondurme: son gercek
+        // rapor varsa onu ver, yoksa hata (uygulama kendi onbellegini gosterir).
+        if (this.cache.data) return this.cache.data;
+        throw new Error('Hava durumu kaynaklari yanit vermedi');
       }
     }
   }

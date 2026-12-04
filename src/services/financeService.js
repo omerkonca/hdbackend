@@ -91,8 +91,7 @@ class FinanceService {
         return { usdTry, eurTry };
       }
     } catch (_) {}
-    // Son care: realistik 2026 mock degerleri.
-    return { usdTry: 39.85, eurTry: 43.10 };
+    return null;
   }
 
   /**
@@ -109,7 +108,14 @@ class FinanceService {
         sell: parseTrNumber(d?.[k]?.Selling),
         change: parseTrNumber(d?.[k]?.Change),
       });
-      const out = { gram: pick('GRA'), silver: pick('GUMUS'), ayar22: pick('YIA'), updatedAt: d?.Update_Date };
+      const out = {
+        gram: pick('GRA'),
+        silver: pick('GUMUS'),
+        ayar22: pick('YIA'),
+        usd: pick('USD'),
+        eur: pick('EUR'),
+        updatedAt: d?.Update_Date,
+      };
       if (this.validGold(out)) return out;
     } catch (_) {}
     try {
@@ -125,6 +131,8 @@ class FinanceService {
         gram: pick('gram-altin'),
         silver: pick('gumus'),
         ayar22: pick('22-ayar-bilezik'),
+        usd: pick('USD'),
+        eur: pick('EUR'),
         updatedAt: d?.Update_Date,
       };
       if (this.validGold(out)) return out;
@@ -160,64 +168,58 @@ class FinanceService {
     });
   }
 
-  // Gunluk degisim simdilik deterministik mock (gunluk RNG yerine sabit kucuk rakamlar).
-  randomChange(seedKey) {
-    const day = new Date().toISOString().slice(0, 10);
-    let h = 0;
-    const s = day + ':' + seedKey;
-    for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
-    // -1.5% ... +1.5% arasinda
-    const v = ((h % 31) - 15) / 10;
-    return Number(v.toFixed(2));
-  }
-
   async getQuotes({ forceRefresh = false } = {}) {
     const now = Date.now();
     if (!forceRefresh && now - this.cache.fetchedAt < this.TTL_MS && this.cache.items.length > 0) {
       return this.cache.items;
     }
-    const [fx, gold] = await Promise.all([this.fetchFxRates(), this.fetchGoldQuotes()]);
-
-    // Gold/silver: Truncgil basarisizsa onceki cache'teki degerleri koru.
+    const gold = await this.fetchGoldQuotes();
     const prev = (code) => this.cache.items.find((i) => i.code === code);
-    const goldItem = gold
-      ? {
-          code: 'GOLD',
-          name: 'Gram Altın',
-          value: Number(gold.gram.sell.toFixed(2)),
-          changePercent: Number.isFinite(gold.gram.change) ? Number(gold.gram.change.toFixed(2)) : 0,
-          unit: 'TRY',
-        }
-      : prev('GOLD');
-    const silverItem =
-      gold && Number(gold.silver.sell) > 0
-        ? {
-            code: 'SILVER',
-            name: 'Gram Gümüş',
-            value: Number(gold.silver.sell.toFixed(2)),
-            changePercent: Number.isFinite(gold.silver.change) ? Number(gold.silver.change.toFixed(2)) : 0,
-            unit: 'TRY',
-          }
-        : prev('SILVER');
+    const quote = (code, name, q) => ({
+      code,
+      name,
+      value: Number(q.sell.toFixed(2)),
+      changePercent: Number.isFinite(q.change) ? Number(q.change.toFixed(2)) : 0,
+      unit: 'TRY',
+    });
+    const okQuote = (q) => q && Number(q.sell) > 0;
 
-    const items = [
-      {
-        code: 'USD',
-        name: 'Dolar',
-        value: Number(fx.usdTry.toFixed(2)),
-        changePercent: this.randomChange('USD'),
-        unit: 'TRY',
-      },
-      {
-        code: 'EUR',
-        name: 'Euro',
-        value: Number(fx.eurTry.toFixed(2)),
-        changePercent: this.randomChange('EUR'),
-        unit: 'TRY',
-      },
-    ];
+    // Doviz: Truncgil (gercek gunluk degisimle); olmazsa Frankfurter/er-api
+    // (degisim bilinmiyor -> onceki degeri koru ya da 0). Uydurma yuzde yok.
+    let usdItem = gold && okQuote(gold.usd) ? quote('USD', 'Dolar', gold.usd) : null;
+    let eurItem = gold && okQuote(gold.eur) ? quote('EUR', 'Euro', gold.eur) : null;
+    let freshFx = Boolean(usdItem && eurItem);
+    if (!usdItem || !eurItem) {
+      const fx = await this.fetchFxRates();
+      if (fx) {
+        freshFx = true;
+        usdItem = usdItem || { ...quote('USD', 'Dolar', { sell: fx.usdTry, change: prev('USD')?.changePercent ?? 0 }) };
+        eurItem = eurItem || { ...quote('EUR', 'Euro', { sell: fx.eurTry, change: prev('EUR')?.changePercent ?? 0 }) };
+      }
+    }
+    usdItem = usdItem || prev('USD');
+    eurItem = eurItem || prev('EUR');
+
+    // Altin/gumus: Truncgil basarisizsa onceki cache'teki gercek degerler.
+    const goldItem = gold ? quote('GOLD', 'Gram Altın', gold.gram) : prev('GOLD');
+    const silverItem = gold && okQuote(gold.silver) ? quote('SILVER', 'Gram Gümüş', gold.silver) : prev('SILVER');
+
+    const health = require('./sourceHealth');
+    if (gold) health.recordSuccess('finance', 'truncgil');
+    else health.recordFailure('finance', 'Truncgil (v4 ve eski) yanit vermedi');
+
+    const items = [];
+    if (usdItem) items.push(usdItem);
+    if (eurItem) items.push(eurItem);
     if (goldItem) items.push(goldItem);
     if (silverItem) items.push(silverItem);
+
+    // Hicbir kaynak yeni veri vermediyse fetchedAt'i ilerletme: uygulama
+    // verinin gercek yasini gostersin. Hic veri yoksa hata ver.
+    if (!gold && !freshFx) {
+      if (this.cache.items.length > 0) return this.cache.items;
+      throw new Error('Finans kaynaklarinin hicbiri yanit vermedi');
+    }
 
     const duzici = gold
       ? this.buildDuziciItems(gold.ayar22)

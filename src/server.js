@@ -217,11 +217,16 @@ const server = app.listen(config.PORT, '0.0.0.0', () => {
   ensurePopupAnnouncementsTable().catch(() => {});
   ensureRlsSecurityOnAllTables().catch(() => {});
 
-  try {
-    const { startEarthquakeCron } = require('./services/earthquakeCronService');
-    startEarthquakeCron();
-  } catch (eqErr) {
-    console.warn('[earthquakeCron] Cron başlatılamadı:', eqErr.message);
+  // Deprem bildirimi artık Supabase'de (Edge Function `earthquake-alert` +
+  // pg_cron, her dakika); Render askıya alınsa da çalışır. Buradaki eski
+  // zamanlayıcı yalnızca acil durumda EARTHQUAKE_PUSH_ON_RENDER=true ile açılır.
+  if (process.env.EARTHQUAKE_PUSH_ON_RENDER === 'true') {
+    try {
+      const { startEarthquakeCron } = require('./services/earthquakeCronService');
+      startEarthquakeCron();
+    } catch (eqErr) {
+      console.warn('[earthquakeCron] Cron başlatılamadı:', eqErr.message);
+    }
   }
 
   const emailStatus = emailService.getEmailStatus();

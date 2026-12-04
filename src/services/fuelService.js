@@ -6,7 +6,8 @@ const { fetchWithTimeout } = require('../utils/helpers');
  * Sirayla:
  *   1) Canli scrape: doviz.com -> goyakit.com -> akaryakit.org
  *   2) city_content.json -> fuel.prices (admin override)
- *   3) Realistik fallback (Nisan 2026 ortalamasi)
+ *   3) Hepsi basarisizsa: son gercek fiyatlar (eski tarihiyle) ya da hata.
+ *      Sahte "ortalama" fiyat gosterilmez.
  *
  * Cache TTL: 60 dakika.
  */
@@ -71,11 +72,14 @@ class FuelService {
       }
     }
 
-    // 3) Fallback (guncel ortalama)
+    // 3) Kaynaklarin hepsi basarisiz: son gercek fiyatlari koru (fetchedAt
+    // eski kalir, uygulama "X saat once" gosterir). Hic yoksa hata ver.
     if (!items || items.length === 0) {
-      items = this.fallbackPrices();
-      source = 'fallback';
+      require('./sourceHealth').recordFailure('fuel', 'doviz.com, goyakit, akaryakit.org yanit vermedi');
+      if (this.cache.items.length > 0) return this.cache.items;
+      throw new Error('Akaryakit kaynaklarinin hicbiri yanit vermedi');
     }
+    require('./sourceHealth').recordSuccess('fuel', source);
 
     const prevItems = this.cache.items || [];
     const enriched = items.map((item) => {
@@ -93,14 +97,6 @@ class FuelService {
 
     this.cache = { fetchedAt: now, items: enriched, source };
     return enriched;
-  }
-
-  fallbackPrices() {
-    return [
-      { code: 'GASOLINE', name: 'Benzin', price: 65.40, unit: 'TL/L' },
-      { code: 'DIESEL', name: 'Motorin', price: 73.47, unit: 'TL/L' },
-      { code: 'LPG', name: 'LPG', price: 35.94, unit: 'TL/L' },
-    ];
   }
 
   async fetchHtml(url) {
