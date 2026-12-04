@@ -426,6 +426,12 @@ class ApiController {
         ok: true,
         fetchedAt: new Date(financeService.cache.fetchedAt).toISOString(),
         items,
+        // Duzici kuyumcu fiyatlari (tahmini). Eski uygulamalar bu alani yok sayar.
+        duzici: {
+          estimated: true,
+          source: 'Düziçi Kuyumcular Birliği katsayısı × 22 ayar piyasa fiyatı',
+          items: financeService.cache.duzici || [],
+        },
       });
     } catch (error) {
       res.status(500).json({ ok: false, message: 'Finans verisi alinamadi.', detail: error.message });
