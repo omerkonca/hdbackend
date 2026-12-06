@@ -62,15 +62,17 @@ class EventService {
     const day = parseInt(parts[0], 10);
     if (!Number.isFinite(day) || day < 1 || day > 31) return null;
 
+    // Önce Türkçe harfleri çevir, sonra temizle: tersi "Aralık"ı "aralk" yapıp
+    // Aralık/Şubat/Mayıs/Ağustos/Eylül/Kasım etkinliklerini düşürüyordu.
     const monthKey = parts[1]
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '')
+      .toLocaleLowerCase('tr-TR')
       .replace(/ı/g, 'i')
       .replace(/ğ/g, 'g')
       .replace(/ü/g, 'u')
       .replace(/ş/g, 's')
       .replace(/ö/g, 'o')
-      .replace(/ç/g, 'c');
+      .replace(/ç/g, 'c')
+      .replace(/[^a-z0-9]/g, '');
     const months = {
       ocak: 0, subat: 1, mart: 2, nisan: 3, mayis: 4, haziran: 5,
       temmuz: 6, agustos: 7, eylul: 8, ekim: 9, kasim: 10, aralik: 11,
@@ -80,7 +82,8 @@ class EventService {
 
     let hour = 21;
     let minute = 0;
-    const timePart = parts.find((p) => /^\d{1,2}:\d{2}$/.test(p));
+    // "15:30, 20:30" gibi çok seanslı kartlarda ilk seans
+    const timePart = parts.map((p) => p.replace(/[^\d:]/g, '')).find((p) => /^\d{1,2}:\d{2}$/.test(p));
     if (timePart) {
       const [h, m] = timePart.split(':').map((n) => parseInt(n, 10));
       if (Number.isFinite(h)) hour = h;
@@ -116,6 +119,43 @@ class EventService {
         link: String(e.link || '').trim(),
         source: String(e.source || 'Yönetici').trim(),
       }));
+  }
+
+  /**
+   * Bubilet kartından bilet fiyatını çıkarır.
+   * Fiyat rakamları iç içe span'lere bölünmüş olabilir ve kartta saat ("17:30")
+   * gibi başka sayılar da var; tüm metni birleştirmek "17:30"+"1000₺" ->
+   * "301000₺" gibi hatalı değerler üretiyordu. Bu yüzden her öğenin metnine
+   * ayrı bakıp yalnızca tamamı fiyat olan öğeleri kabul ediyoruz. İndirimli
+   * kartlarda eski ve yeni fiyat birlikte durduğu için en düşüğü seçiyoruz.
+   */
+  extractBubiletPrice($, card) {
+    const amounts = [];
+    $(card).find('.date-price-trigger, span, p').each((_, el) => {
+      const txt = $(el).text().replace(/\s+/g, ' ').trim();
+      const m = txt.match(/^(?:₺\s*)?(\d{1,3}(?:\.\d{3})*|\d+)(?:,(\d{1,2}))?\s*(?:₺|TL)$/i);
+      if (!m) return;
+      const value = Number(m[1].replace(/\./g, '')) + (m[2] ? Number(`0.${m[2]}`) : 0);
+      if (value > 0 && value < 100000) amounts.push(value);
+    });
+    if (amounts.length === 0) return 'Biletli';
+    const min = Math.min(...amounts);
+    const formatted = min.toLocaleString('tr-TR', {
+      minimumFractionDigits: Number.isInteger(min) ? 0 : 2,
+      maximumFractionDigits: 2,
+    });
+    return `${formatted} ₺`;
+  }
+
+  dropNationalPromos(events) {
+    const keyOf = (e) => `${String(e.title || '').trim().toLowerCase()}|${String(e.location || '').trim().toLowerCase()}`;
+    const cities = new Map();
+    for (const e of events) {
+      const k = keyOf(e);
+      if (!cities.has(k)) cities.set(k, new Set());
+      cities.get(k).add(e.city);
+    }
+    return events.filter((e) => cities.get(keyOf(e)).size < 3);
   }
 
   async scrapeBubiletEvents(cityName) {
@@ -190,9 +230,7 @@ class EventService {
             imageUrl = src.startsWith('//') ? 'https:' + src : (src.startsWith('/') ? 'https://www.bubilet.com.tr' + src : src);
           }
 
-          const priceText = $(card).find('.date-price-trigger, span').text().trim();
-          const priceMatch = priceText.match(/(\d+[\d.,]*\s*₺)/);
-          const price = priceMatch ? priceMatch[1] : (priceText.includes('TL') ? priceText : 'Biletli');
+          const price = this.extractBubiletPrice($, card);
 
           const hrefSlug = href.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').slice(0, 48) || `evt-${Date.now()}-${i}`;
 
@@ -206,7 +244,7 @@ class EventService {
             location: location || cityName,
             date: eventDate.toISOString(),
             imageUrl: this.normalizeEventImageUrl(imageUrl || this.getImageForCategory(this.inferCategory(title))),
-            price: price.includes('₺') || price.includes('TL') ? price : 'Biletli',
+            price,
             link: href.startsWith('http') ? href : 'https://www.bubilet.com.tr' + href,
             source: 'Bubilet'
           });
@@ -340,6 +378,12 @@ class EventService {
           console.warn(`[EventService] Skipping city ${city} due to error:`, cityErr.message);
         }
       }
+
+      // Bubilet her şehir sayfasına ulusal/yurt dışı tanıtımlar da koyuyor
+      // (ör. Üsküp'teki bir konser). Aynı etkinlik aynı mekanla 3+ şehirde
+      // çıkıyorsa yerel değildir; turnelerde mekan şehre göre değiştiği için
+      // gerçek bölge etkinlikleri bu filtreye takılmaz.
+      bubiletEvents = this.dropNationalPromos(bubiletEvents);
 
       // Save scraped Bubilet events to DB cache if we successfully found any
       if (bubiletEvents.length > 0) {

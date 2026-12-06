@@ -2471,6 +2471,62 @@
           <button class="btn btn-primary" style="margin-top:12px" onclick="applyBranding()">✓ Forma Yansıt</button>
           <span style="margin-left:12px; color:var(--text-muted); font-size:12px">Sonra üstteki "Tümünü Kaydet" ile kaydedin.</span>
         </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="section-title">❄️ Sezon Teması &amp; Kış</div>
+          <p style="color:var(--text-muted); font-size:13px; margin-top:0">Uygulama güncellemesi gerekmez. Kullanıcı kar efektini uygulama ayarlarından kapatabilir; telefonda "animasyonu azalt" açıksa efekt hiç çıkmaz.</p>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px">
+            <label style="grid-column: span 2; display:flex; align-items:center; gap:10px; font-weight:600; cursor:pointer">
+              <input type="checkbox" id="seasonWinterEnabled" style="width:18px; height:18px; accent-color:var(--primary)">
+              Kış temasını aç (kış logosu + ana kartta günde bir kez kısa kar efekti)
+            </label>
+            <div class="form-group">
+              <label>Başlangıç</label>
+              <input id="seasonWinterStart" type="date">
+            </div>
+            <div class="form-group">
+              <label>Bitiş</label>
+              <input id="seasonWinterEnd" type="date">
+            </div>
+            <div class="form-group" style="grid-column: span 2">
+              <label>Kış logosu (asset:... veya https://...) — boşsa mevcut logo kullanılır</label>
+              <input id="seasonWinterLogoUrl" placeholder="https://.../kis_logo.png">
+            </div>
+            <label style="display:flex; align-items:center; gap:10px; cursor:pointer">
+              <input type="checkbox" id="seasonSnowEffect" style="width:18px; height:18px; accent-color:var(--primary)">
+              Kar efekti
+            </label>
+            <label style="display:flex; align-items:center; gap:10px; cursor:pointer">
+              <input type="checkbox" id="seasonFrostWarning" style="width:18px; height:18px; accent-color:var(--primary)">
+              Buzlanma uyarısı (gece ≤ 0°C)
+            </label>
+            <label style="grid-column: span 2; display:flex; align-items:center; gap:10px; cursor:pointer">
+              <input type="checkbox" id="seasonNewYear" style="width:18px; height:18px; accent-color:var(--primary)">
+              Yılbaşı geri sayımı (25–31 Aralık, gece yarısı konfeti)
+            </label>
+
+            <hr style="grid-column: span 2; border:0; border-top:1px solid var(--border); margin:4px 0">
+
+            <label style="grid-column: span 2; display:flex; align-items:center; gap:10px; font-weight:600; cursor:pointer">
+              <input type="checkbox" id="seasonSnowHolidayActive" style="width:18px; height:18px; accent-color:var(--primary)">
+              🏫 Kar tatili duyurusu (ana sayfada üst kartın hemen altında bant)
+            </label>
+            <div class="form-group">
+              <label>Başlık</label>
+              <input id="seasonSnowHolidayTitle" placeholder="Okullar yarın tatil">
+            </div>
+            <div class="form-group">
+              <label>Bitiş günü (bu günün sonunda bant kalkar)</label>
+              <input id="seasonSnowHolidayUntil" type="date">
+            </div>
+            <div class="form-group" style="grid-column: span 2">
+              <label>Açıklama</label>
+              <input id="seasonSnowHolidayMessage" placeholder="Osmaniye Valiliği kar nedeniyle tüm okullarda eğitime 1 gün ara verdi.">
+            </div>
+          </div>
+          <span style="color:var(--text-muted); font-size:12px">Bildirim için ayrıca Bildirimler bölümünden duyuru gönderin.</span><br>
+          <button class="btn btn-primary" style="margin-top:12px" onclick="applySeasonal()">✓ Kaydet</button>
+        </div>
       </div>
 
       <!-- Supporters wall copy -->
@@ -5771,6 +5827,7 @@ Nöbetçi eczaneler, elektrik & su kesintileri, vefat ilanları, son dakika habe
       document.getElementById('brandAccentBlue').value = normalizeHex(b.accentBlueColor, '#1F6FEB');
       document.getElementById('brandSplashBg').value = normalizeHex(b.splashBackgroundColor, '#0C0C0C');
 
+      fillSeasonalForm();
       fillSupportersWallForm();
 
       // Quick actions
@@ -6022,6 +6079,61 @@ Nöbetçi eczaneler, elektrik & su kesintileri, vefat ilanları, son dakika habe
       rawData.branding.accentBlueColor = document.getElementById('brandAccentBlue').value.toUpperCase();
       rawData.branding.splashBackgroundColor = document.getElementById('brandSplashBg').value.toUpperCase();
       showToast('Forma yansıtıldı, kaydediliyor...');
+      saveData();
+    }
+
+    function fillSeasonalForm() {
+      const el = (id) => document.getElementById(id);
+      if (!el('seasonWinterEnabled')) return;
+      const s = rawData.seasonal || {};
+      const w = s.winter || {};
+      const h = s.snowHoliday || {};
+      const now = new Date();
+      // Ocak-Şubat'ta açılırsa sezon geçen Aralık'ta başlamış sayılır
+      const y = now.getMonth() < 6 ? now.getFullYear() - 1 : now.getFullYear();
+      el('seasonWinterEnabled').checked = w.enabled === true;
+      el('seasonWinterStart').value = w.start || `${y}-12-01`;
+      el('seasonWinterEnd').value = w.end || `${y + 1}-02-28`;
+      el('seasonWinterLogoUrl').value = w.logoUrl || '';
+      el('seasonSnowEffect').checked = w.snowEffect !== false;
+      el('seasonFrostWarning').checked = s.frostWarning !== false;
+      el('seasonNewYear').checked = s.newYearCountdown !== false;
+      el('seasonSnowHolidayActive').checked = h.active === true;
+      el('seasonSnowHolidayTitle').value = h.title || '';
+      el('seasonSnowHolidayMessage').value = h.message || '';
+      el('seasonSnowHolidayUntil').value = h.until || '';
+    }
+
+    function applySeasonal() {
+      const el = (id) => document.getElementById(id);
+      const holidayActive = el('seasonSnowHolidayActive').checked;
+      if (holidayActive && !el('seasonSnowHolidayTitle').value.trim()) {
+        showToast('Kar tatili için başlık girin.', true);
+        return;
+      }
+      if (el('seasonWinterStart').value && el('seasonWinterEnd').value &&
+          el('seasonWinterStart').value > el('seasonWinterEnd').value) {
+        showToast('Kış teması bitişi başlangıçtan önce olamaz.', true);
+        return;
+      }
+      rawData.seasonal = {
+        winter: {
+          enabled: el('seasonWinterEnabled').checked,
+          start: el('seasonWinterStart').value,
+          end: el('seasonWinterEnd').value,
+          logoUrl: el('seasonWinterLogoUrl').value.trim(),
+          snowEffect: el('seasonSnowEffect').checked,
+        },
+        frostWarning: el('seasonFrostWarning').checked,
+        newYearCountdown: el('seasonNewYear').checked,
+        snowHoliday: {
+          active: holidayActive,
+          title: el('seasonSnowHolidayTitle').value.trim(),
+          message: el('seasonSnowHolidayMessage').value.trim(),
+          until: el('seasonSnowHolidayUntil').value,
+        },
+      };
+      showToast('Sezon ayarları kaydediliyor...');
       saveData();
     }
 
