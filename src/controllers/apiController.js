@@ -577,6 +577,7 @@ class ApiController {
         ok: true,
         message: 'Etkinlik cache yenilendi.',
         count: items.length,
+        bubilet: eventService.lastBubiletStats,
         fetchedAt: new Date(eventService.cache.fetchedAt || Date.now()).toISOString(),
       });
     } catch (error) {

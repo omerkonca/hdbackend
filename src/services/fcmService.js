@@ -19,6 +19,12 @@ function ensureFirebase() {
   }
 }
 
+/** Cihazın artık var olmadığını gösteren FCM hataları (geçici hatalar dahil değil). */
+const DEAD_TOKEN_CODES = new Set([
+  'messaging/registration-token-not-registered',
+  'messaging/invalid-registration-token',
+]);
+
 async function sendMulticast(tokens, { title, body, data = {} }) {
   if (!ensureFirebase() || tokens.length === 0) {
     return { sent: 0, failed: tokens.length, error: 'FCM not configured or no tokens' };
@@ -36,6 +42,8 @@ async function sendMulticast(tokens, { title, body, data = {} }) {
 
   let sent = 0;
   let failed = 0;
+  const deadTokens = [];
+  const errorCodes = {};
 
   for (const batch of chunks) {
     const response = await admin.messaging().sendEachForMulticast({
@@ -56,9 +64,26 @@ async function sendMulticast(tokens, { title, body, data = {} }) {
     });
     sent += response.successCount;
     failed += response.failureCount;
+    response.responses.forEach((r, idx) => {
+      if (r.success) return;
+      const code = r.error?.code || 'unknown';
+      errorCodes[code] = (errorCodes[code] || 0) + 1;
+      if (DEAD_TOKEN_CODES.has(code)) deadTokens.push(batch[idx]);
+    });
   }
 
-  return { sent, failed };
+  // Ölü anahtarları sil: bir sonraki gönderimde yine "başarısız" sayılmasınlar.
+  let removed = 0;
+  if (deadTokens.length > 0) {
+    try {
+      removed = await require('./pushTokenService').deleteDeviceTokens(deadTokens);
+    } catch (e) {
+      console.error('[FCM] dead token cleanup failed:', e.message);
+    }
+  }
+  if (failed > 0) console.log('[FCM] multicast failures:', errorCodes, 'removed dead tokens:', removed);
+
+  return { sent, failed, removed, errorCodes };
 }
 
 async function sendToTopic(topic, { title, body, data = {}, collapseKey = null }) {

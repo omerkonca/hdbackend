@@ -89,6 +89,8 @@ router.post('/send', requireAdminToken, async (req, res) => {
       ok: true,
       sent: result.sent,
       failed: result.failed,
+      removed: result.removed || 0,
+      errorCodes: result.errorCodes || {},
       total: tokens.length,
     });
   } catch (e) {

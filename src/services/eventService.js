@@ -11,6 +11,12 @@ class EventService {
     };
     this.CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour (full server)
     this.CITIES = ['Osmaniye', 'Adana', 'Hatay', 'Gaziantep', 'Kahramanmaraş', 'Mersin'];
+    this.resetBubiletStats();
+  }
+
+  /** Son taramanın özeti: admin "Etkinlikleri yenile" yanıtında görünür. */
+  resetBubiletStats() {
+    this.lastBubiletStats = { at: null, pages: 0, okPages: 0, statuses: {}, errors: [], events: 0, usedCache: false };
   }
 
   getCacheTtlMs() {
@@ -179,13 +185,20 @@ class EventService {
 
     for (const url of urls) {
       try {
+        // Sayfa ~600 KB; Render'da 6 sn yetmeyip boş dönüyordu.
         const response = await fetchWithTimeout(url, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'tr-TR,tr;q=0.9'
           }
-        });
-        if (!response.ok) continue;
+        }, 20000);
+        this.lastBubiletStats.pages++;
+        if (!response.ok) {
+          this.lastBubiletStats.statuses[response.status] = (this.lastBubiletStats.statuses[response.status] || 0) + 1;
+          continue;
+        }
+        this.lastBubiletStats.okPages++;
 
         const html = await response.text();
         const $ = cheerio.load(html);
@@ -251,6 +264,9 @@ class EventService {
         });
       } catch (error) {
         console.warn(`[EventService] Error fetching ${url}:`, error.message);
+        if (this.lastBubiletStats.errors.length < 5) {
+          this.lastBubiletStats.errors.push(`${url.replace('https://www.bubilet.com.tr/', '')}: ${error.name === 'AbortError' ? 'zaman aşımı' : error.message}`);
+        }
       }
     }
 
@@ -356,6 +372,8 @@ class EventService {
       console.log('[EventService] Refreshing events from sources...');
       const newsEvents = [];
       let bubiletEvents = [];
+      this.resetBubiletStats();
+      this.lastBubiletStats.at = new Date().toISOString();
 
       // Düziçi yerel etkinlikleri
       try {
@@ -384,6 +402,7 @@ class EventService {
       // çıkıyorsa yerel değildir; turnelerde mekan şehre göre değiştiği için
       // gerçek bölge etkinlikleri bu filtreye takılmaz.
       bubiletEvents = this.dropNationalPromos(bubiletEvents);
+      this.lastBubiletStats.events = bubiletEvents.length;
 
       // Save scraped Bubilet events to DB cache if we successfully found any
       if (bubiletEvents.length > 0) {
@@ -405,6 +424,7 @@ class EventService {
             const nowTime = new Date();
             const cachedFuture = content.scrapedEvents.filter(e => new Date(e.date) >= nowTime);
             bubiletEvents.push(...cachedFuture);
+            this.lastBubiletStats.usedCache = true;
             console.log(`[EventService] Loaded ${cachedFuture.length} cached Bubilet events from database.`);
           }
         } catch (dbErr) {
@@ -439,6 +459,17 @@ class EventService {
       });
 
       uniqueItems.sort((a, b) => new Date(a.date) - new Date(b.date));
+
+      // Biten etkinlikleri gönderme (admin listesinde kalmış eski kopyalar dahil);
+      // tarihi okunamayanlar korunur. Gün sonuna kadar o günün etkinliği görünür.
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      const upcoming = uniqueItems.filter((e) => {
+        const t = new Date(e.date).getTime();
+        return !Number.isFinite(t) || t >= startOfToday.getTime() - 3 * 60 * 60 * 1000;
+      });
+      uniqueItems.length = 0;
+      uniqueItems.push(...upcoming);
 
       this.cache = {
         fetchedAt: now,

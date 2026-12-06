@@ -2351,6 +2351,11 @@
           <p style="color:var(--text-muted); font-size:13px">Uygulamadaki etkinlikler sayfasında yer alacak manuel etkinlikleri yönetin. Otomatik çekilenlerin yanında sergilenir.</p>
           <div id="eventsList" style="margin-top:16px"></div>
           <button class="btn btn-primary" style="width:100%; margin-top:16px; justify-content:center" onclick="createNewEvent()">➕ Yeni Etkinlik Ekle</button>
+          <div style="display:flex; gap:10px; margin-top:10px; flex-wrap:wrap">
+            <button class="btn btn-secondary" onclick="refreshEventsNow(this)">🔄 Bubilet'ten şimdi yenile</button>
+            <button class="btn btn-secondary" onclick="removePastCustomEvents()">🧹 Geçmiş etkinlikleri listeden sil</button>
+          </div>
+          <div id="eventsRefreshResult" style="font-size:12px; color:var(--text-muted); margin-top:8px"></div>
         </div>
 
         <!-- Editor Container -->
@@ -3876,7 +3881,8 @@
         const data = await res.json();
         if (res.ok && data.ok) {
           resultEl.style.color = 'var(--success)';
-          resultEl.textContent = `Gönderildi: ${data.sent ?? 0} başarılı, ${data.failed ?? 0} başarısız (toplam ${data.total ?? 0})`;
+          resultEl.textContent = `Gönderildi: ${data.sent ?? 0} başarılı, ${data.failed ?? 0} başarısız (toplam ${data.total ?? 0})` +
+            (data.removed ? ` · ${data.removed} artık kullanılmayan cihaz listeden silindi` : '');
           showToast('Bildirim gönderildi');
           document.getElementById('pushTitle').value = '';
           document.getElementById('pushBody').value = '';
@@ -7613,6 +7619,42 @@ Nöbetçi eczaneler, elektrik & su kesintileri, vefat ilanları, son dakika habe
     // ─────────────────────────────────────────────
     //  CUSTOM EVENTS MANAGER
     // ─────────────────────────────────────────────
+
+    async function refreshEventsNow(btn) {
+      const out = document.getElementById('eventsRefreshResult');
+      btn.disabled = true;
+      out.textContent = 'Taranıyor… (1-2 dk sürebilir)';
+      try {
+        const res = await fetch('/api/events/refresh', { method: 'POST', headers: { 'x-admin-token': currentToken } });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.message || 'Yenilenemedi');
+        const b = data.bubilet || {};
+        const codes = Object.entries(b.statuses || {}).map(([k, v]) => `HTTP ${k} ×${v}`).join(', ');
+        const errs = (b.errors || []).join(' · ');
+        out.innerHTML = `Uygulamada ${data.count} etkinlik. Bubilet: ${b.okPages || 0}/${b.pages || 0} sayfa okundu, ${b.events || 0} etkinlik` +
+          (b.usedCache ? ' — <b style="color:#b91c1c">canlı tarama başarısız, son kayıt kullanıldı</b>' : '') +
+          (codes ? ` · ${escapeHtml(codes)}` : '') + (errs ? `<br>${escapeHtml(errs)}` : '');
+        showToast('Etkinlikler yenilendi');
+      } catch (err) {
+        out.textContent = 'Hata: ' + err.message;
+        showToast('Etkinlikler yenilenemedi: ' + err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function removePastCustomEvents() {
+      const list = rawData.customEvents || [];
+      const start = new Date(); start.setHours(0, 0, 0, 0);
+      const keep = list.filter((e) => { const t = new Date(e.date).getTime(); return !Number.isFinite(t) || t >= start.getTime(); });
+      const removed = list.length - keep.length;
+      if (!removed) { showToast('Listede geçmiş etkinlik yok.'); return; }
+      if (!confirm(`${removed} geçmiş etkinlik listeden silinecek (${keep.length} kalacak). Devam edilsin mi?`)) return;
+      rawData.customEvents = keep;
+      renderEvents();
+      showToast(`${removed} geçmiş etkinlik silindi, kaydediliyor...`);
+      saveData();
+    }
 
     function renderEvents() {
       const events = rawData.customEvents || [];

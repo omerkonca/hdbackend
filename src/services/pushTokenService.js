@@ -199,7 +199,43 @@ async function logPush({ title, body, target, sent, failed }) {
   } catch (_) {}
 }
 
+/**
+ * FCM'nin "bu anahtar artık geçersiz" dediği cihazları siler (uygulama
+ * kaldırılmış / anahtar yenilenmiş). Cihaz hâlâ yüklüyse uygulama en geç 7 günde
+ * bir yeni anahtarını yeniden kaydeder.
+ */
+async function deleteDeviceTokens(tokens) {
+  const list = [...new Set((tokens || []).filter(Boolean))];
+  if (list.length === 0) return 0;
+  const pool = getDbPool();
+  if (pool) {
+    try {
+      const res = await pool.query('DELETE FROM device_tokens WHERE token = ANY($1::text[])', [list]);
+      return res.rowCount || 0;
+    } catch (e) {
+      console.error('[PushTokenService] deleteDeviceTokens direct PG error:', e.message);
+    }
+  }
+  try {
+    const db = requireSupabaseAdmin();
+    let removed = 0;
+    for (let i = 0; i < list.length; i += 200) {
+      const { error, count } = await db
+        .from('device_tokens')
+        .delete({ count: 'exact' })
+        .in('token', list.slice(i, i + 200));
+      if (error) throw new Error(error.message);
+      removed += count || 0;
+    }
+    return removed;
+  } catch (e) {
+    console.error('[PushTokenService] deleteDeviceTokens:', e.message);
+    return 0;
+  }
+}
+
 module.exports = {
+  deleteDeviceTokens,
   upsertDeviceToken,
   fetchMarketingTokens,
   fetchPlusDeviceTokens,
