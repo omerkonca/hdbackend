@@ -19,6 +19,7 @@ const {
   scrubUngrounded,
   renderFullText,
 } = require('../utils/bulletinHelpers');
+const { buildBulletinCollage } = require('../utils/bulletinCollage');
 
 /** Bülten için önce denenecek (daha güçlü) modeller — günde tek çağrı olduğu için maliyeti düşük */
 const REPORTER_GEMINI_MODELS = String(process.env.AI_REPORTER_GEMINI_MODEL || 'gemini-2.5-pro')
@@ -638,6 +639,8 @@ class AiReporterService {
         const sources = [...new Set(cluster.items.map((x) => x.n.sourceName || 'Kaynak'))];
         refs[ref] = {
           lead: leadNews,
+          // Kapak kolajı için kümedeki haberlerin tamamı (görselleri farklı gazetelerden gelebilir)
+          news: cluster.items.map((x) => x.n),
           items: cluster.items.map((x) => ({
             newsId: x.n.id,
             title: x.n.title,
@@ -793,6 +796,30 @@ class AiReporterService {
     if (this.scoreSnapshot(snapshot) <= 2) return 'calm';
     if (snapshot.newsCount > 0) return 'news';
     return 'city';
+  }
+
+  /**
+   * Bülten sırasıyla (önce manşet, sonra hikâyeler; Düziçi önce, Osmaniye sonra)
+   * haberleri toplayıp görsellerinden kolaj üretir.
+   */
+  async buildCoverCollage(out, refs, targetDate) {
+    const order = [];
+    const pushRef = (r) => {
+      if (r && refs[r] && !order.includes(r)) order.push(r);
+    };
+    pushRef(out.leadRef);
+    for (const s of out.stories || []) for (const r of s.refs || []) if (String(r).startsWith('H')) pushRef(r);
+    for (const r of Object.keys(refs)) if (r.startsWith('H')) pushRef(r);
+    for (const s of out.stories || []) for (const r of s.refs || []) pushRef(r);
+    // Her olay tek kare: kümedeki tüm gazetelerin görselleri tek adayda birleşir
+    const newsList = order.map((r) => {
+      const { lead, news } = refs[r];
+      const group = [lead, ...(news || []).filter((n) => n !== lead)];
+      return { images: group.flatMap((n) => [n?.imageUrl, n?.image_url, ...(n?.images || [])]) };
+    });
+    const collage = await buildBulletinCollage(newsList, targetDate);
+    if (collage) console.log(`[ai-reporter] Kapak kolajı: ${collage.count} görsel -> ${collage.url}`);
+    return collage;
   }
 
   pickCoverImage(theme, seed = '') {
@@ -1212,7 +1239,15 @@ class AiReporterService {
     const fullText = locked ? renderFullText(publicReport) : fullReportText;
 
     const theme = out.themeHint || this.pickDominantTheme(snapshot, title, summary);
-    const imageUrl = this.pickCoverImage(theme, `${title}|${targetDate}`);
+    let imageUrl = this.pickCoverImage(theme, `${title}|${targetDate}`);
+    // Kapak: bültene giren haberlerin kendi fotoğraflarından kolaj (yoksa sabit kapak)
+    let collage = null;
+    try {
+      collage = await this.buildCoverCollage(out, refs, targetDate);
+      if (collage?.url) imageUrl = collage.url;
+    } catch (err) {
+      console.warn('[ai-reporter] Kapak kolajı üretilemedi:', err.message);
+    }
     const questionOfTheDay = out.questionOfTheDay;
     const fuelSnapshot = {
       date: targetDate,
@@ -1248,6 +1283,7 @@ class AiReporterService {
       questionOfTheDay,
       keyHighlights,
       report,
+      collage: collage ? { count: collage.count, sources: collage.sources } : null,
     };
 
     if (!publish) {
