@@ -1607,7 +1607,9 @@ KURALLAR:
               }
             } catch (_) {}
 
-            if (beautifyEnabled && details.fullText && details.fullText.trim().length > 80) {
+            // Yapay zekâ metni 2-4 paragrafa indirir; isim/fiyat listeleri kaybolmasın
+            const hasList = /^(?:\d+\. |• )/m.test(details.fullText || '');
+            if (beautifyEnabled && !hasList && details.fullText && details.fullText.trim().length > 80) {
               try {
                 const settings = cityContent?.aiNewsSettings || {};
                 const dailyLimit = Number(settings.beautifyDailyLimit ?? 25);
@@ -2040,6 +2042,29 @@ KURALLAR:
     return this.parseArticleHtmlToText(html);
   }
 
+  /**
+   * Haber içindeki gerçek liste/tabloyu (isim listesi, fiyat tablosu vb.) satırlara çevirir.
+   * İlgili haber bağlantıları ve sayfa düzeni için kullanılan tablolarda null döner.
+   */
+  listElementToText($, el) {
+    const clean = (node) => $(node).text().replace(/\s+/g, ' ').trim();
+    const isTable = el.tagName === 'table';
+    const rows = $(el).find(isTable ? 'tr' : 'li').toArray();
+    const lines = rows
+      .map((row) => (isTable
+        ? $(row).find('th, td').toArray().map(clean).filter((cell) => cell && cell !== ':').join(' · ')
+        : clean(row)))
+      .filter(Boolean);
+    if (lines.length < 2 || lines.some((line) => line.length > 300)) return null;
+
+    const linkLength = $(el).find('a').toArray().reduce((sum, a) => sum + clean(a).length, 0);
+    if (linkLength > lines.join('').length / 2) return null;
+
+    if (isTable) return lines.join('\n');
+    const ordered = el.tagName === 'ol';
+    return lines.map((line, i) => (ordered ? `${i + 1}. ${line}` : `• ${line}`)).join('\n');
+  }
+
   parseArticleHtmlToText(html) {
     try {
       const $ = cheerio.load(html);
@@ -2088,12 +2113,25 @@ KURALLAR:
 
       // 3. Paragrafları ve alt başlıkları temiz bir şekilde topla
       const pElements = $container.find('p');
-      const targetElements = pElements.length >= 2 ? pElements : $container.find('p, h2, h3, h4, blockquote');
+      const textSelector = pElements.length >= 2 ? 'p' : 'p, h2, h3, h4, blockquote';
+      const targetElements = $container.find(`${textSelector}, ol, ul, table`);
 
       const blocks = [];
+      const listElements = new Set();
+      let textBlockCount = 0;
       const noiseLineRe = /^(paylaş|paylas|tweet|linkedin|pinterest|telegram|whatsapp|yazdır|yazdir|kopyala|facebook|reddit|önceki|sonraki|paylaşım|yorum|haber merkezi|editör|yayınlanma|güncelleme|reklam|sponsor|abone ol|kategori|etiket|etiketler|tüm hakları saklıdır|copyright|©.*|kaynak\s*:.*|muhabir\s*:.*|içeriği görüntüle.*|https?:\/\/\S+)$/i;
 
       targetElements.each((_, el) => {
+        // Alınmış bir listenin içindeki öğeler ikinci kez eklenmez
+        if ($(el).parents().toArray().some((parent) => listElements.has(parent))) return;
+        if (['ol', 'ul', 'table'].includes(el.tagName)) {
+          const listText = this.listElementToText($, el);
+          if (listText) {
+            listElements.add(el);
+            blocks.push(listText);
+          }
+          return;
+        }
         const text = $(el).text().replace(/\s+/g, ' ').trim();
         if (text.length > 20 && !noiseLineRe.test(text) && !blocks.includes(text)) {
           // Navigasyon veya menü listesi başlıklarını engelle
@@ -2101,10 +2139,11 @@ KURALLAR:
             return;
           }
           blocks.push(text);
+          textBlockCount += 1;
         }
       });
 
-      if (blocks.length > 0) {
+      if (textBlockCount > 0) {
         return blocks.join('\n\n');
       }
 
