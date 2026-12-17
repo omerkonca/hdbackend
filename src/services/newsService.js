@@ -38,6 +38,8 @@ class NewsService {
     this._publisherCache = { at: 0, limit: 0, items: [] };
     this._publisherInflight = null;
     this.PUBLISHER_CACHE_MS = 5 * 60 * 1000;
+    this.LOCAL_KEEP_DAYS = 7;
+    this._localNewsLoaded = false;
   }
 
   /** Yeni haber eklendiğinde/silindiğinde yayıncı önbelleğini boşaltır. */
@@ -128,6 +130,55 @@ class NewsService {
     } catch (_) {
       return [];
     }
+  }
+
+  /**
+   * Son günlerin yerel haberleri. Gazetelerin genel RSS'i yalnızca son ~20 haberi
+   * verir; bildirimi giden bir haber 1-2 saatte RSS'ten düşünce listeden de
+   * kayboluyordu. Veritabanı süreç başına bir kez okunur (Supabase trafiği için),
+   * sonrasında bellekteki liste taşınır.
+   */
+  async getRecentLocalNews() {
+    const cutoff = Date.now() - this.LOCAL_KEEP_DAYS * 24 * 60 * 60 * 1000;
+    const keep = (item) =>
+      item &&
+      item.category !== 'Türkiye' &&
+      item.scope !== 'turkey' &&
+      !this.isOwnPublisherItem(item) &&
+      !this.isJunkContent(item.title, item.summary) &&
+      new Date(item.createdAt || 0).getTime() >= cutoff;
+
+    let stored = [];
+    const pool = getDbPool();
+    if (!this._localNewsLoaded && pool) {
+      try {
+        const res = await pool.query(
+          `SELECT id, title, summary, image_url, images, created_at, source_url, source_name, category, video_url, verified, is_ai_generated, is_ai_optimized, full_text
+           FROM news_items
+           WHERE category <> 'Türkiye' AND created_at >= $1
+           ORDER BY created_at DESC
+           LIMIT 150`,
+          [new Date(cutoff).toISOString()],
+        );
+        stored = res.rows.map((row) => this.mapDbRowToItem(row));
+        this._localNewsLoaded = true;
+      } catch (err) {
+        console.warn('[news] recent local news read failed:', err.message);
+      }
+    }
+
+    const byId = new Map();
+    for (const item of [...stored, ...(this.cache.items || [])]) {
+      if (keep(item)) byId.set(item.id, item);
+    }
+    return [...byId.values()];
+  }
+
+  /** RSS'ten düşmüş yerel haberleri taze listeye ekler (RSS'teki hali önceliklidir). */
+  mergeRecentLocalNews(items, recent, max) {
+    const ids = new Set(items.map((item) => item.id));
+    const missing = recent.filter((item) => !ids.has(item.id));
+    return missing.length === 0 ? items : this.mergeAndDedupeNews([...items, ...missing], max);
   }
 
   prependToCache(item) {
@@ -1081,6 +1132,7 @@ KURALLAR:
       const now = Date.now();
       let items = await this.scrapeNews({ max: Math.max(max, 120) });
       items = await this.enrichItemsFromCache(items);
+      items = this.mergeRecentLocalNews(items, await this.getRecentLocalNews(), Math.max(max, 120));
       try {
         const publisherItems = await this.getPublisherNewsFromDb(40);
         if (publisherItems.length > 0) {
