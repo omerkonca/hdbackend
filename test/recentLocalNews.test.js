@@ -12,7 +12,7 @@ const item = (id, title, h, extra = {}) => ({
   summary: '',
   imageUrl: 'https://example.com/a.jpg',
   sourceUrl: `https://example.com/${id}`,
-  sourceName: 'Sabır Gazetesi',
+  sourceName: 'Hasret Gazetesi',
   category: 'Düziçi',
   createdAt: hoursAgo(h),
   ...extra,

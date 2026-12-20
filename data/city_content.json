@@ -404,24 +404,11 @@
   "news": {
     "sources": [
       {
-        "url": "https://www.sabirgazetesi.com/rss/duzici",
-        "name": "Sabır Gazetesi Düziçi",
-        "scope": "duzici",
-        "isActive": true,
-        "filterDuzici": false
-      },
-      {
         "url": "https://www.hasretgazetesi.com.tr/rss/duzici",
         "name": "Hasret Gazetesi Düziçi",
         "scope": "duzici",
         "isActive": true,
         "filterDuzici": false
-      },
-      {
-        "url": "https://www.sabirgazetesi.com/rss",
-        "name": "Sabır Gazetesi",
-        "scope": "osmaniye",
-        "isActive": true
       },
       {
         "url": "https://www.hasretgazetesi.com.tr/rss",

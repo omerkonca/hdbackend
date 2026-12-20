@@ -1,4 +1,5 @@
 const cheerio = require('cheerio');
+const { isBlockedUrl, isBlockedNewsItem, isBlockedSource } = require('../utils/blockedPublishers');
 const config = require('../config');
 const fileService = require('./fileService');
 const {
@@ -795,6 +796,7 @@ KURALLAR:
   }
 
   async fetchRss(url) {
+    if (isBlockedUrl(url)) throw new Error('Engelli yayinci');
     const timeoutMs = this.getFetchTimeoutMs(url) || this.RSS_TIMEOUT_MS;
     try {
       const res = await fetchPage(
@@ -820,7 +822,7 @@ KURALLAR:
       const fromJson = Array.isArray(data?.news?.sources) ? data.news.sources : null;
       if (fromJson && fromJson.length > 0) {
         const active = fromJson
-          .filter((s) => s && s.url && s.isActive !== false)
+          .filter((s) => s && s.url && s.isActive !== false && !isBlockedSource(s))
           .map((s) => ({
             url: String(s.url),
             name: String(s.name || ''),
@@ -832,7 +834,7 @@ KURALLAR:
     } catch (_) {
       // JSON okunamazsa config'e dus.
     }
-    return config.NEWS.SOURCES.filter((s) => s && s.url && s.isActive !== false);
+    return config.NEWS.SOURCES.filter((s) => s && s.url && s.isActive !== false && !isBlockedSource(s));
   }
 
   async scrapeNews({ max = 100 } = {}) {
@@ -881,6 +883,7 @@ KURALLAR:
     }));
     // Son güvenlik ağı: sync'e yerel kaynaklardan gelen ulusal çöp girmesin (ancak Türkiye kategorisindeki haberler BPT kurallarıyla süzülür)
     const cleaned = enriched.filter((item) => {
+      if (isBlockedNewsItem(item)) return false;
       if (item.category === 'Türkiye' || item.scope === 'turkey') {
         return !this.isJunkTurkeyNews(item.title, item.summary);
       }
@@ -1732,6 +1735,7 @@ KURALLAR:
     if (!url || !url.startsWith('http')) {
       throw new Error('Gecersiz URL');
     }
+    if (isBlockedUrl(url)) throw new Error('Engelli yayinci');
     const res = await fetchPage(
       url,
       {
