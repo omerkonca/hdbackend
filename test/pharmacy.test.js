@@ -66,7 +66,7 @@ test('local backup from another duty day is ignored', () => {
   assert.equal(new PharmacyService().loadFromLocalFile().length, 1);
 });
 
-test('push goes out in the evening only, once, with the current pharmacy', async () => {
+test('weekday push goes out in the evening only, once, with the current pharmacy', async () => {
   const sent = [];
   mock.method(fcm, 'isFcmConfigured', () => true);
   mock.method(fcm, 'sendToTopic', async (topic, m) => { sent.push([topic, m.body]); });
@@ -88,4 +88,21 @@ test('push goes out in the evening only, once, with the current pharmacy', async
   assert.equal(sent.length, 1);
   assert.equal(sent[0][0], 'pharmacy_plus');
   assert.match(sent[0][1], /^SERKAN/);
+});
+
+test('weekend push goes to everyone in the morning, not in the evening', async () => {
+  const sent = [];
+  mock.method(fcm, 'isFcmConfigured', () => true);
+  mock.method(fcm, 'sendToTopic', async (topic, m) => { sent.push([topic, m.body]); });
+  mock.method(fs, 'existsSync', () => false);
+  mock.method(fs, 'writeFileSync', () => {});
+  const list = [{ name: 'BÜYÜKMERT', dateLabel: 'Bugün', dateRange: '26 Aralık 2026' }];
+  at('2026-12-26T18:05:00+03:00'); // Cumartesi
+  await new PharmacyService().maybePushDutyPharmacy(list);
+  assert.equal(sent.length, 0);
+  mock.timers.setTime(Date.parse('2026-12-26T09:05:00+03:00'));
+  await new PharmacyService().maybePushDutyPharmacy(list);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], 'news_duzici');
+  assert.match(sent[0][1], /bugün nöbetçidir/);
 });

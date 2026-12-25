@@ -303,10 +303,10 @@ const server = app.listen(config.PORT, '0.0.0.0', () => {
         dailyBriefingMs: config.DAILY_BRIEFING.CHECK_INTERVAL_MS,
       };
 
-  // Nöbetçi eczane bildirimi (18:00 TR); pencere dışında ağ isteği yapmaz.
+  // Nöbetçi eczane bildirimi (hafta içi 18:00, hafta sonu 09:00 TR); pencere dışında ağ isteği yapmaz.
   setInterval(() => {
-    pharmacyService.runEveningPushJob().catch((err) => {
-      console.warn('[pharmacy] evening push job failed:', err.message);
+    pharmacyService.runDutyPushJob().catch((err) => {
+      console.warn('[pharmacy] duty push job failed:', err.message);
     });
   }, 10 * 60 * 1000);
 

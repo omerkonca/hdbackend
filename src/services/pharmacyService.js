@@ -14,13 +14,18 @@ const MONTH_NAMES = [
   'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık',
 ];
 
-// Nöbet akşam başladığı için bildirim akşam gider (İstanbul saati, dakika).
-const PUSH_START_MIN = 18 * 60;
-const PUSH_END_MIN = 19 * 60 + 30;
+// Bildirim penceresi (İstanbul saati, dakika). Hafta içi nöbet akşam başlar;
+// hafta sonu gündüz de nöbetçi arandığı için sabah gider.
+const PUSH_WINDOW_MIN = 90;
+const WEEKDAY_PUSH_MIN = 18 * 60;
+const WEEKEND_PUSH_MIN = 9 * 60;
 
-function istanbulMinutes(ms = Date.now()) {
+function pushWindow(ms = Date.now()) {
   const d = new Date(ms + 3 * 60 * 60 * 1000);
-  return d.getUTCHours() * 60 + d.getUTCMinutes();
+  const isWeekend = d.getUTCDay() === 0 || d.getUTCDay() === 6;
+  const start = isWeekend ? WEEKEND_PUSH_MIN : WEEKDAY_PUSH_MIN;
+  const minutes = d.getUTCHours() * 60 + d.getUTCMinutes();
+  return { isWeekend, open: minutes >= start && minutes < start + PUSH_WINDOW_MIN };
 }
 
 class PharmacyService {
@@ -706,19 +711,18 @@ class PharmacyService {
     }
   }
 
-  /** Akşam bildirimi: uygulama trafiğine bağlı kalmadan zamanında gitsin. */
-  async runEveningPushJob() {
-    const m = istanbulMinutes();
-    if (m < PUSH_START_MIN || m >= PUSH_END_MIN) return;
+  /** Uygulama trafiğine bağlı kalmadan bildirimi zamanında gönderir. */
+  async runDutyPushJob() {
+    if (!pushWindow().open) return;
     await this.maybePushDutyPharmacy(await this.getDutyPharmacies());
   }
 
   async maybePushDutyPharmacy(pharmacies) {
     if (this._isPushingPharmacy) return;
 
-    // 1. Saat kontrolü: yalnızca akşam nöbeti başlarken
-    const timeVal = istanbulMinutes();
-    if (timeVal < PUSH_START_MIN || timeVal >= PUSH_END_MIN) return;
+    // 1. Saat kontrolü
+    const { isWeekend, open } = pushWindow();
+    if (!open) return;
 
     const todayKey = dutyDateKey();
 
@@ -752,13 +756,10 @@ class PharmacyService {
       } catch (_) {}
 
       // Hafta sonu (Cumartesi = 6, Pazar = 0) ise HERKESE (news_duzici), hafta içi ise SADECE PLUS (pharmacy_plus)
-      const dayOfWeek = new Date(`${todayKey}T00:00:00Z`).getUTCDay();
-      const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-
       const targetTopic = isWeekend ? 'news_duzici' : 'pharmacy_plus';
       const title = isWeekend ? '🏥 Hafta Sonu Nöbetçi Eczane' : '👑 Bu Akşam Nöbetçi Eczane (Plus)';
       const body = isWeekend
-        ? `${todayPharmacy.name} (${todayPharmacy.address || 'Düziçi'}) bu akşam nöbetçidir. Sağlıklı hafta sonları dileriz.`
+        ? `${todayPharmacy.name} (${todayPharmacy.address || 'Düziçi'}) bugün nöbetçidir. Sağlıklı hafta sonları dileriz.`
         : `${todayPharmacy.name} (${todayPharmacy.address || 'Düziçi'}) bu akşam nöbetçidir.`;
 
       await fcmService.sendToTopic(targetTopic, {
