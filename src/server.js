@@ -303,6 +303,13 @@ const server = app.listen(config.PORT, '0.0.0.0', () => {
         dailyBriefingMs: config.DAILY_BRIEFING.CHECK_INTERVAL_MS,
       };
 
+  // Nöbetçi eczane bildirimi (18:00 TR); pencere dışında ağ isteği yapmaz.
+  setInterval(() => {
+    pharmacyService.runEveningPushJob().catch((err) => {
+      console.warn('[pharmacy] evening push job failed:', err.message);
+    });
+  }, 10 * 60 * 1000);
+
   if (config.RUNTIME.LIGHT_BACKGROUND_JOBS) {
     console.log('[server] hafif arka plan modu — periyodik tarama yok, cache API isteğinde yenilenir');
     // Gün sonu özeti için saatte bir kontrol yeterli (günde tek AI çağrısı, 19:00 TR)

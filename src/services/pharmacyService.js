@@ -2,16 +2,25 @@ const fs = require('fs');
 const path = require('path');
 const config = require('../config');
 const { normalizeText, fetchPage, stripHtml, fetchWithTimeout } = require('../utils/helpers');
-const { normalizePharmacyDateLabels } = require('../utils/pharmacyDutyLabels');
+const {
+  normalizePharmacyDateLabels,
+  dutyDateKey,
+  isCurrentDuty,
+} = require('../utils/pharmacyDutyLabels');
 const fcmService = require('./fcmService');
 
-function istanbulDateKey(ms = Date.now()) {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Europe/Istanbul',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date(ms));
+const MONTH_NAMES = [
+  'Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran',
+  'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık',
+];
+
+// Nöbet akşam başladığı için bildirim akşam gider (İstanbul saati, dakika).
+const PUSH_START_MIN = 18 * 60;
+const PUSH_END_MIN = 19 * 60 + 30;
+
+function istanbulMinutes(ms = Date.now()) {
+  const d = new Date(ms + 3 * 60 * 60 * 1000);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
 }
 
 class PharmacyService {
@@ -186,75 +195,22 @@ class PharmacyService {
     return pharmacies;
   }
 
-  async scrapeDutyPharmaciesEczanelerOrg() {
-    const url = 'https://eczaneler.org/osmaniye-duzici-nobetci-eczaneleri';
-    const res = await fetchWithTimeout(
-      url,
-      {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-          Accept:
-            'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-          'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
-        },
-      },
-      15000,
-    );
-
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const html = await res.text();
-    const cheerio = require('cheerio');
-    const $ = cheerio.load(html);
-
-    const list = [];
-    $('h3').each((i, el) => {
-      const title = $(el).text().trim();
-      if (
-        title.toLowerCase().includes('eczane') &&
-        !title.toLowerCase().includes('diğer') &&
-        !title.toLowerCase().includes('hizmet') &&
-        !title.toLowerCase().includes('nasıl') &&
-        !title.toLowerCase().includes('saatleri') &&
-        !title.toLowerCase().includes('sorular')
-      ) {
-        const parent = $(el).parent();
-        const address = parent.find('.line-clamp-2').text().replace(/\s+/g, ' ').trim() ||
-                        parent.find('span:contains("Mahallesi"), span:contains("Cad"), span:contains("Sok")').text().replace(/\s+/g, ' ').trim() ||
-                        'Düziçi / Osmaniye';
-        const phone = parent.find('a[href^="tel:"]').text().trim() ||
-                      parent.find('a[href^="tel:"]').attr('href')?.replace('tel:', '').trim() || '';
-        let dateRange = '';
-        parent.find('span').each((_, span) => {
-          const t = $(span).text().trim();
-          if (/^\d{2}:\d{2}\s*-\s*\d{2}:\d{2}$/.test(t)) {
-            dateRange = t;
-          }
-        });
-
-        if (title && (phone.length >= 6 || address.length >= 10)) {
-          list.push({
-            name: title.replace(/\s+/g, ' ').trim(),
-            address: address.replace(/\s+/g, ' ').trim(),
-            phone: phone.replace(/\s+/g, ' ').trim(),
-            dateLabel: 'Bugün',
-            dateRange: dateRange || 'Bugün 08:00 - Yarın 08:00',
-          });
-        }
-      }
-    });
-
-    if (list.length === 0) {
-      throw new Error('Eczaneler.org üzerinden eczane verisi parse edilemedi.');
-    }
-    return list;
-  }
-
   async scrapeOsmaniyeEczaciOdasi() {
-    const url = 'http://www.osmaniyeeczaciodasi.org.tr/nobetci-eczaneler';
+    // Tarihsiz "Bugün" sayfası gece yarısı başlığı yeni güne çevirip eski
+    // eczaneyi göstermeye devam ediyor, sabah da boş kalıyor. Bu yüzden nöbet
+    // gününü formla açıkça soruyoruz.
+    const url = 'https://www.osmaniyeeczaciodasi.org.tr/nobetci-eczaneler';
+    const [year, month, day] = dutyDateKey().split('-');
+    const dutyDate = `${day}.${month}.${year}`;
     const res = await fetchWithTimeout(
       url,
       {
+        method: 'POST',
+        body: new URLSearchParams({
+          tarih1: dutyDate,
+          ilce: '1267', // Düziçi
+          gnr: ' NÖBETLERİ GÖSTER ',
+        }),
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
@@ -274,9 +230,7 @@ class PharmacyService {
     const cheerio = require('cheerio');
     const $ = cheerio.load(html);
 
-    const rawText = $('body').text();
-    const dateMatch = rawText.match(/(\d{1,2}\s+[A-Za-zÇĞİÖŞÜçğıöşü]+\s+\d{4}[^\n<]*Nöbetçi\s+Eczaneler)/i);
-    const dateRange = dateMatch ? dateMatch[1].trim() : 'Bugün';
+    const dateRange = `${Number(day)} ${MONTH_NAMES[Number(month) - 1]} ${year} Nöbetçi Eczaneler`;
 
     const pharmacies = [];
     $('.nobet-kart').each((i, el) => {
@@ -284,6 +238,8 @@ class PharmacyService {
       if (!cardText.toUpperCase().includes('DÜZİÇİ') && !cardText.toUpperCase().includes('DUZICI')) {
         return;
       }
+      // Kart istenen güne ait değilse kullanma.
+      if (!cardText.includes(dutyDate)) return;
 
       const titleEl = $(el).find('h4');
       let name = titleEl.find('strong').text().trim();
@@ -375,8 +331,7 @@ class PharmacyService {
         const $ = cheerio.load(html);
 
         const infoText =
-          $('.ecz-module-info-text').text().trim() ||
-          'Bugün akşamdan yarına kadar';
+          $('.ecz-module-info-text').first().text().trim();
 
         const pharmacies = [];
         $('.ecz-module-pharmacy-item').each((i, el) => {
@@ -435,39 +390,27 @@ class PharmacyService {
   }
 
   async _scrapeDutyPharmaciesChain() {
-    try {
-      return await this.scrapeOsmaniyeEczaciOdasi();
-    } catch (errOdasi) {
-      console.warn(
-        '[pharmacy] Osmaniye Eczacı Odası scrape failed, trying Posta:',
-        errOdasi.message,
-      );
+    const sources = [
+      ['Eczacı Odası', () => this.scrapeOsmaniyeEczaciOdasi()],
+      ['Posta/Milliyet', () => this.scrapePostaDutyPharmacies()],
+      ['eczaneler.gen.tr', () => this.scrapeDutyPharmaciesHtml()],
+      ['Jina', () => this.scrapeDutyPharmaciesViaJina()],
+    ];
+    const errors = [];
+    for (const [name, scrape] of sources) {
       try {
-        return await this.scrapePostaDutyPharmacies();
-      } catch (errPosta) {
-        console.warn(
-          '[pharmacy] Posta/Milliyet scrape failed, trying Eczaneler.org:',
-          errPosta.message,
-        );
-        try {
-          return await this.scrapeDutyPharmaciesEczanelerOrg();
-        } catch (errOrg) {
-          console.warn(
-            '[pharmacy] Eczaneler.org scrape failed, trying legacy HTML:',
-            errOrg.message,
-          );
-          try {
-            return await this.scrapeDutyPharmaciesHtml();
-          } catch (err) {
-            console.warn(
-              '[pharmacy] HTML scrape failed, trying Jina fallback:',
-              err.message,
-            );
-            return await this.scrapeDutyPharmaciesViaJina();
-          }
+        const list = await scrape();
+        // Yanlış günün eczanesi, hiç veri olmamasından kötüdür.
+        if (!list.some((p) => isCurrentDuty(p))) {
+          throw new Error('bugünün nöbetçisi yok');
         }
+        return list;
+      } catch (err) {
+        console.warn(`[pharmacy] ${name} başarısız:`, err.message);
+        errors.push(`${name}: ${err.message}`);
       }
     }
+    throw new Error(errors.join(' | '));
   }
 
   loadFromLocalFile() {
@@ -481,6 +424,11 @@ class PharmacyService {
       if (fs.existsSync(cachePath)) {
         const raw = fs.readFileSync(cachePath, 'utf8');
         const parsed = JSON.parse(raw);
+        const savedAt = Date.parse(parsed.updatedAt);
+        if (!Number.isFinite(savedAt) || dutyDateKey(savedAt) !== dutyDateKey()) {
+          console.log('[pharmacy] Local file backup is from another duty day, ignored.');
+          return null;
+        }
         if (Array.isArray(parsed.pharmacies) && parsed.pharmacies.length > 0) {
           console.log('[pharmacy] Loaded pharmacies from local file backup.');
           return parsed.pharmacies;
@@ -526,8 +474,8 @@ class PharmacyService {
         `);
         if (res.rows && res.rows.length > 0) {
           const latestFetchedAt = res.rows[0].fetched_at;
-          const cacheDate = istanbulDateKey(new Date(latestFetchedAt).getTime());
-          const nowDate = istanbulDateKey();
+          const cacheDate = dutyDateKey(new Date(latestFetchedAt).getTime());
+          const nowDate = dutyDateKey();
           const ageMs = Date.now() - new Date(latestFetchedAt).getTime();
           // Nöbetçi eczane günlük değişir. 18 saatten eski veya dünden kalan veri kesinlikle KULLANILAMAZ!
           const maxStaleMs = 18 * 60 * 60 * 1000;
@@ -563,8 +511,8 @@ class PharmacyService {
       const latestFetchedAt = data[0].fetched_at;
       if (!latestFetchedAt) return null;
 
-      const cacheDate = istanbulDateKey(new Date(latestFetchedAt).getTime());
-      const nowDate = istanbulDateKey();
+      const cacheDate = dutyDateKey(new Date(latestFetchedAt).getTime());
+      const nowDate = dutyDateKey();
       const ageMs = Date.now() - new Date(latestFetchedAt).getTime();
       const maxStaleMs = 18 * 60 * 60 * 1000;
       if (cacheDate !== nowDate || ageMs > maxStaleMs) {
@@ -635,7 +583,7 @@ class PharmacyService {
     if (forceRefresh) return false;
     if (!this.cache.pharmacies.length) return false;
     const isFresh = Date.now() - this.cache.fetchedAt < config.PHARMACY.CACHE_TTL_MS;
-    const sameDay = istanbulDateKey(this.cache.fetchedAt) === istanbulDateKey();
+    const sameDay = dutyDateKey(this.cache.fetchedAt) === dutyDateKey();
     return isFresh && sameDay;
   }
 
@@ -735,7 +683,7 @@ class PharmacyService {
 
       const sameDayMemory =
         this.cache.pharmacies.length > 0 &&
-        istanbulDateKey(this.cache.fetchedAt) === istanbulDateKey();
+        dutyDateKey(this.cache.fetchedAt) === dutyDateKey();
       if (sameDayMemory) {
         console.warn('[pharmacy] using same-day memory cache after scrape failure');
         return this.enrichPharmacies(
@@ -758,25 +706,21 @@ class PharmacyService {
     }
   }
 
+  /** Akşam bildirimi: uygulama trafiğine bağlı kalmadan zamanında gitsin. */
+  async runEveningPushJob() {
+    const m = istanbulMinutes();
+    if (m < PUSH_START_MIN || m >= PUSH_END_MIN) return;
+    await this.maybePushDutyPharmacy(await this.getDutyPharmacies());
+  }
+
   async maybePushDutyPharmacy(pharmacies) {
     if (this._isPushingPharmacy) return;
 
-    // 1. Saat kontrolü (Türkiye saati UTC+3)
-    const now = new Date();
-    const istanbulOffset = 3 * 60; // UTC+3
-    const localMs = now.getTime() + (istanbulOffset + now.getTimezoneOffset()) * 60000;
-    const istDate = new Date(localMs);
-    const istHour = istDate.getHours();
-    const istMinute = istDate.getMinutes();
-    const timeVal = istHour * 60 + istMinute;
+    // 1. Saat kontrolü: yalnızca akşam nöbeti başlarken
+    const timeVal = istanbulMinutes();
+    if (timeVal < PUSH_START_MIN || timeVal >= PUSH_END_MIN) return;
 
-    // Yalnızca sabah nöbet devrinden sonra (08:30 - 11:00 arası) gönderilebilir.
-    // Gece veya öğleden sonra kesinlikle otomatik push atılmaz!
-    if (timeVal < 510 || timeVal > 660) {
-      return;
-    }
-
-    const todayKey = istanbulDateKey();
+    const todayKey = dutyDateKey();
 
     // 2. Kalıcı kontrol (Sunucu yeniden başlasa bile diske bakılır)
     const PUSH_STATE_FILE = path.join(__dirname, '../../data/last_pharmacy_push.json');
@@ -792,7 +736,7 @@ class PharmacyService {
     if (!fcmService.isFcmConfigured()) return;
     if (!pharmacies || !pharmacies.length) return;
 
-    const todayPharmacy = pharmacies.find((p) => p.dateLabel === 'Bugün') || pharmacies[0];
+    const todayPharmacy = pharmacies.find((p) => isCurrentDuty(p));
     if (!todayPharmacy) return;
 
     this._isPushingPharmacy = true;
@@ -808,14 +752,14 @@ class PharmacyService {
       } catch (_) {}
 
       // Hafta sonu (Cumartesi = 6, Pazar = 0) ise HERKESE (news_duzici), hafta içi ise SADECE PLUS (pharmacy_plus)
-      const dayOfWeek = istDate.getDay();
+      const dayOfWeek = new Date(`${todayKey}T00:00:00Z`).getUTCDay();
       const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
 
       const targetTopic = isWeekend ? 'news_duzici' : 'pharmacy_plus';
-      const title = isWeekend ? '🏥 Hafta Sonu Nöbetçi Eczane' : '👑 Bugün Nöbetçi Eczane (Plus)';
+      const title = isWeekend ? '🏥 Hafta Sonu Nöbetçi Eczane' : '👑 Bu Akşam Nöbetçi Eczane (Plus)';
       const body = isWeekend
-        ? `${todayPharmacy.name} (${todayPharmacy.address || 'Düziçi'}) nöbetçidir. Sağlıklı hafta sonları dileriz.`
-        : `${todayPharmacy.name} (${todayPharmacy.address || 'Düziçi'}) nöbetçidir.`;
+        ? `${todayPharmacy.name} (${todayPharmacy.address || 'Düziçi'}) bu akşam nöbetçidir. Sağlıklı hafta sonları dileriz.`
+        : `${todayPharmacy.name} (${todayPharmacy.address || 'Düziçi'}) bu akşam nöbetçidir.`;
 
       await fcmService.sendToTopic(targetTopic, {
         title,

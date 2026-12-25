@@ -84,6 +84,13 @@ function effectiveDateLabel(pharmacy, nowMs = Date.now()) {
   return 'Eski';
 }
 
+/** Kaydın nöbet tarihi metinden okunabiliyor VE şu anki nöbet gününe mi ait? */
+function isCurrentDuty(pharmacy, nowMs = Date.now()) {
+  const year = parseInt(istanbulDateKeyLocal(nowMs).slice(0, 4), 10);
+  if (!parseDutyStartFromRange(pharmacy?.dateRange, year)) return false;
+  return effectiveDateLabel(pharmacy, nowMs) === 'Bugün';
+}
+
 function normalizePharmacyDateLabels(pharmacies, nowMs = Date.now()) {
   if (!Array.isArray(pharmacies)) return pharmacies;
   const mapped = pharmacies
@@ -107,6 +114,9 @@ function normalizePharmacyDateLabels(pharmacies, nowMs = Date.now()) {
 }
 
 module.exports = {
+  // Nöbet günü 08:30'da değişir: 02:00'de hâlâ önceki günün nöbeti sürer.
+  dutyDateKey: istanbulDateKeyLocal,
+  isCurrentDuty,
   effectiveDateLabel,
   normalizePharmacyDateLabels,
 };
